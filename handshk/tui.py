@@ -145,7 +145,7 @@ def _init_colors() -> dict[str, int]:
     curses.init_pair(6, curses.COLOR_WHITE, bg)
     pairs["ready"] = curses.color_pair(1) | curses.A_BOLD
     pairs["in_progress"] = curses.color_pair(5) | curses.A_BOLD
-    pairs["selected_border"] = curses.color_pair(6) | curses.A_BOLD
+    pairs["selected_border"] = curses.color_pair(2) | curses.A_BOLD
     pairs["blocked"] = curses.color_pair(4) | curses.A_BOLD
     pairs["mailbox_unread"] = curses.color_pair(2) | curses.A_BOLD
     pairs["done"] = curses.color_pair(3) | curses.A_BOLD
@@ -315,7 +315,7 @@ def _draw_board(
                 y + 1,
                 x + 4,
                 _clip(id_text, body_w - len(prio_text) - 1),
-                colors["selected_border"] if selected else colors["header"],
+                (colors["selected_border"] | curses.A_REVERSE) if selected else colors["header"],
             )
             _safe_addstr(
                 stdscr,
