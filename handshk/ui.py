@@ -16,6 +16,7 @@ _CODES = {
     "green": "\033[32m",
     "yellow": "\033[33m",
     "cyan": "\033[36m",
+    "magenta": "\033[35m",
 }
 
 
@@ -45,9 +46,11 @@ class Palette:
         if status == "done":
             return self._wrap(status, "green")
         if status == "in_progress":
-            return self._wrap(status, "cyan", "bold")
+            return self._wrap(status, "magenta", "bold")
         if status == "blocked":
             return self._wrap(status, "red")
+        if status == "open":
+            return self._wrap(status, "cyan")
         return self._wrap(status, "dim")
 
     def priority(self, prio: int) -> str:
@@ -200,9 +203,11 @@ def _style_accent(text: str, style_key: str, pal: Palette) -> str:
     if style_key == "done":
         return pal._wrap(text, "green", "bold")
     if style_key == "in_progress":
-        return pal._wrap(text, "cyan", "bold")
+        return pal._wrap(text, "magenta", "bold")
     if style_key == "blocked":
         return pal._wrap(text, "red", "bold")
+    if style_key == "open":
+        return pal._wrap(text, "cyan", "bold")
     return pal.bold(text)
 
 
@@ -225,7 +230,7 @@ def _card_box_lines(task: dict[str, Any], style_key: str, inner_w: int, pal: Pal
     elif task["status"] == "done" and task.get("commit_ref"):
         meta = f"#{task['commit_ref']}"
 
-    edge_color = "cyan" if style_key == "in_progress" else ("red" if style_key == "blocked" else ("green" if style_key == "done" else "dim"))
+    edge_color = "magenta" if style_key == "in_progress" else ("red" if style_key == "blocked" else ("green" if style_key == "done" else ("cyan" if style_key == "open" else "dim")))
     tl = pal._wrap("╭" + "─" * border_w + "╮", edge_color)
     bl = pal._wrap("╰" + "─" * border_w + "╯", edge_color)
     vl = pal._wrap("│", edge_color)
