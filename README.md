@@ -66,6 +66,7 @@ Every command supports `--json` for scripts and agents.
 | Command | Purpose |
 |---|---|
 | `handshk` | Show visual terminal Kanban board when initialized, or setup hint |
+| `handshk ui` *(alias: `tui`)* | Interactive Kanban TUI (mouse + keyboard, auto-refreshes every 1.5s) |
 | `handshk board [--width <cols>]` | Display 4-column Kanban board (`READY`, `BLOCKED`, `IN PROGRESS`, `DONE`) |
 | `handshk init` | Create `.handshk/state.db` (WAL mode) |
 | `handshk add "<title>" [--spec] [--blocked-by] [--priority]` | Add a task |
