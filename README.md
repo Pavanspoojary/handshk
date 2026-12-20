@@ -51,7 +51,7 @@ Using `AGENTS.md` as a shared chat log forces every agent to re-read old resolve
 
 ### Install via npm (recommended)
 
-Automatically installs both `handshk` and `handshake` globally, and symlinks `skills/handshk` into `~/.agents/skills` plus every detected agent home (`~/.codex`, `~/.gemini/config`, `~/.claude`):
+Automatically installs both `handshk` and `handshake` globally, and symlinks `skills/handshk` into `~/.agents/skills` plus every detected coding agent home (Claude Code, Codex, Gemini CLI, Antigravity, Cursor, OpenCode, Copilot, Windsurf, Cline, Roo, Kiro, Trae, Qwen, Continue, CodeBuddy, Command Code, Zencoder, Aider Desk, Goose, Augment, Junie, Factory, Amp, Kilo Code):
 
 ```bash
 # From npm (recommended)
