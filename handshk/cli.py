@@ -1,9 +1,10 @@
-"""Minimal CLI for HANDSHK."""
+"""Minimal, TTY-aware CLI for HANDSHK."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,20 +13,29 @@ from . import __version__
 from .git_ctx import diff_summary, head_short
 from .mcp_server import serve as serve_mcp
 from .store import HandshkError, Store, VALID_MSG_KINDS, VALID_STATUSES, find_root
+from .ui import (
+    Palette,
+    format_log,
+    format_message_line,
+    format_prime,
+    format_task_detail,
+    format_task_line,
+)
+
+HELP_EPILOG = """examples:
+  handshk init
+  handshk add "Build auth API" --spec "POST /login + tests" --priority 1
+  handshk add "Build login UI" --blocked-by hs-1
+  handshk prime --for antigravity --diff
+  handshk claim hs-1 --as antigravity
+  handshk send "Ready for review" --from antigravity --to codex --task hs-1 --kind review
+  handshk reply 1 "LGTM, ship it" --from codex
+  handshk close hs-1 --summary "Added /login endpoint and tests"
+"""
 
 
 def _print_json(data: Any) -> None:
     print(json.dumps(data, indent=2))
-
-
-def _format_task_line(task: dict[str, Any]) -> str:
-    owner = f" @{task['owner']}" if task.get("owner") else ""
-    blockers = (
-        f" [blocked: {','.join(task['open_blockers'])}]"
-        if task.get("open_blockers")
-        else ""
-    )
-    return f"  {task['id']} [p{task['priority']}] {task['status']}{owner}: {task['title']}{blockers}"
 
 
 def _open_store(cwd: Path | None = None) -> Store:
@@ -41,13 +51,72 @@ def _split_csv(value: str | None) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def _run_doctor() -> dict[str, Any]:
+    cwd = Path.cwd().resolve()
+    root = find_root(cwd)
+    cli_path = shutil.which("handshk")
+    git_head = head_short(root or cwd)
+    home = Path.home()
+    skill_paths = {
+        "agents": str(home / ".agents/skills/handshk/SKILL.md"),
+        "codex": str(home / ".codex/skills/handshk/SKILL.md"),
+        "gemini": str(home / ".gemini/config/skills/handshk/SKILL.md"),
+    }
+    skills = {name: Path(p).is_file() for name, p in skill_paths.items()}
+    db_info: dict[str, Any] = {"initialized": False}
+    if root is not None:
+        with Store(root) as store:
+            db_info = {
+                "initialized": True,
+                "root": str(root),
+                "db": str(store.path),
+                "integrity": store.integrity_check(),
+                "counts": store.counts(),
+            }
+    return {
+        "version": __version__,
+        "cli_on_path": cli_path,
+        "git_head": git_head or None,
+        "skills": skills,
+        "store": db_info,
+    }
+
+
+def _print_doctor(report: dict[str, Any], pal: Palette) -> None:
+    ok_tag = pal.ok("ok")
+    miss_tag = pal.warn("missing")
+    print(f"{pal.bold('HANDSHK doctor')}  v{report['version']}")
+    cli_val = report["cli_on_path"] or miss_tag
+    print(f"  cli:    {cli_val}")
+    git_val = report["git_head"] or pal.dim("not a git repo or no commits")
+    print(f"  git:    {git_val}")
+    store = report["store"]
+    if store["initialized"]:
+        c = store["counts"]
+        integrity = ok_tag if store["integrity"] == "ok" else pal.warn(store["integrity"])
+        print(f"  store:  {store['db']} ({integrity})")
+        print(
+            f"  state:  ready:{c['ready']} active:{c['in_progress']} "
+            f"open:{c['open']} done:{c['done']} unread:{c['unread']}"
+        )
+    else:
+        print(f"  store:  {pal.dim('not initialized in current directory (run: handshk init)')}")
+    skill_line = "  ".join(
+        f"{name}:{ok_tag if found else miss_tag}" for name, found in report["skills"].items()
+    )
+    print(f"  skills: {skill_line}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="handshk",
         description="Minimal, low-token task graph and handoff mailbox for coding agents.",
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"handshk {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    sub = parser.add_subparsers(dest="command")
 
     p_init = sub.add_parser("init", help="Initialize .handshk/state.db in current repo")
     p_init.add_argument("--json", action="store_true")
@@ -59,6 +128,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--priority", type=int, default=2, choices=[1, 2, 3])
     p_add.add_argument("--json", action="store_true")
 
+    p_show = sub.add_parser("show", help="Show full task details, blockers, and messages")
+    p_show.add_argument("task_id")
+    p_show.add_argument("--json", action="store_true")
+
+    p_block = sub.add_parser("block", help="Add a blocker dependency to an existing task")
+    p_block.add_argument("task_id")
+    p_block.add_argument("--by", dest="blocker_id", required=True)
+    p_block.add_argument("--json", action="store_true")
+
     p_ready = sub.add_parser("ready", help="List only unblocked open tasks")
     p_ready.add_argument("--limit", type=int, default=10)
     p_ready.add_argument("--json", action="store_true")
@@ -68,10 +146,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--limit", type=int, default=20)
     p_list.add_argument("--json", action="store_true")
 
+    p_log = sub.add_parser("log", help="Show recent closed task summaries")
+    p_log.add_argument("--limit", type=int, default=10)
+    p_log.add_argument("--json", action="store_true")
+
     p_claim = sub.add_parser("claim", help="Claim an unblocked task for an agent")
     p_claim.add_argument("task_id")
     p_claim.add_argument("--as", dest="agent", required=True)
     p_claim.add_argument("--json", action="store_true")
+
+    p_release = sub.add_parser("release", help="Release a claimed task back to open")
+    p_release.add_argument("task_id")
+    p_release.add_argument("--json", action="store_true")
 
     p_close = sub.add_parser("close", help="Close a task with a compact summary")
     p_close.add_argument("task_id")
@@ -87,6 +173,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--task", dest="task_id", default=None)
     p_send.add_argument("--kind", choices=VALID_MSG_KINDS, default="handoff")
     p_send.add_argument("--json", action="store_true")
+
+    p_reply = sub.add_parser("reply", help="Reply to an existing message ID")
+    p_reply.add_argument("msg_id", type=int)
+    p_reply.add_argument("body")
+    p_reply.add_argument("--from", dest="sender", required=True)
+    p_reply.add_argument("--kind", choices=VALID_MSG_KINDS, default="note")
+    p_reply.add_argument("--json", action="store_true")
 
     p_inbox = sub.add_parser("inbox", help="Read messages (non-destructive unless --ack)")
     p_inbox.add_argument("--for", dest="recipient", default=None)
@@ -104,45 +197,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="Show compact counts")
     p_status.add_argument("--json", action="store_true")
 
+    p_doctor = sub.add_parser("doctor", help="Check CLI, store, git, and skill setup")
+    p_doctor.add_argument("--json", action="store_true")
+
     p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio MCP server")
     p_mcp.add_argument("--root", default=None, help="Repository root containing .handshk/")
 
     return parser
 
 
-def _render_prime(brief: dict[str, Any], diff: str) -> str:
-    c = brief["counts"]
-    lines = [
-        f"HANDSHK | ready:{c['ready']} active:{c['in_progress']} open:{c['open']} done:{c['done']} unread:{c['unread']}"
-    ]
-    if brief["active"]:
-        lines.append("ACTIVE:")
-        lines.extend(_format_task_line(t) for t in brief["active"])
-    if brief["ready"]:
-        lines.append("READY:")
-        lines.extend(_format_task_line(t) for t in brief["ready"])
-    if brief["unread"]:
-        lines.append("UNREAD:")
-        for m in brief["unread"]:
-            ref = f" ({m['task_id']})" if m.get("task_id") else ""
-            lines.append(f"  #{m['id']} [{m['kind']}] {m['sender']}->{m['recipient']}{ref}: {m['body']}")
-    if brief["recent_done"]:
-        lines.append("RECENT DONE:")
-        for t in brief["recent_done"]:
-            sha = f" [{t['commit_ref']}]" if t.get("commit_ref") else ""
-            summary = t["summary"].replace("\n", " ")[:140]
-            lines.append(f"  {t['id']}{sha}: {t['title']} -- {summary}")
-    if diff:
-        lines.append("DIFF:")
-        for line in diff.splitlines():
-            lines.append(f"  {line}")
-    return "\n".join(lines)
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    pal = Palette(force_no_color=args.no_color)
+
     try:
+        if args.command is None:
+            root = find_root()
+            if root is None:
+                print(
+                    f"{pal.bold('HANDSHK')} v{__version__} - minimal task graph & handoff mailbox\n"
+                    f"Not initialized here. Run: {pal.bold('handshk init')}\n"
+                    f"For all commands: {pal.dim('handshk --help')}"
+                )
+                return 0
+            with Store(root) as store:
+                brief = store.prime(limit=3)
+                print(format_prime(brief, diff="", pal=pal))
+            return 0
+
         if args.command == "init":
             store, created = Store.init()
             try:
@@ -157,7 +240,15 @@ def main(argv: list[str] | None = None) -> int:
                 _print_json(payload)
             else:
                 state = "Initialized" if created else "Already initialized"
-                print(f"{state}: {payload['db']}")
+                print(f"{pal.ok(state)}: {payload['db']}")
+            return 0
+
+        if args.command == "doctor":
+            report = _run_doctor()
+            if args.json:
+                _print_json(report)
+            else:
+                _print_doctor(report, pal)
             return 0
 
         if args.command == "mcp":
@@ -177,7 +268,23 @@ def main(argv: list[str] | None = None) -> int:
                 if args.json:
                     _print_json(task)
                 else:
-                    print(f"Added {task['id']}: {task['title']}")
+                    print(f"Added {pal.bold(task['id'])}: {task['title']}")
+                return 0
+
+            if args.command == "show":
+                task = store.task_detail(args.task_id)
+                if args.json:
+                    _print_json(task)
+                else:
+                    print(format_task_detail(task, pal))
+                return 0
+
+            if args.command == "block":
+                task = store.add_blocker(args.task_id, args.blocker_id)
+                if args.json:
+                    _print_json(task)
+                else:
+                    print(f"{pal.bold(task['id'])} now blocked by {args.blocker_id}")
                 return 0
 
             if args.command == "ready":
@@ -187,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
                 elif not tasks:
                     print("No ready tasks.")
                 else:
-                    print("\n".join(_format_task_line(t).lstrip() for t in tasks))
+                    print("\n".join(format_task_line(t, pal, indent="") for t in tasks))
                 return 0
 
             if args.command == "list":
@@ -197,7 +304,15 @@ def main(argv: list[str] | None = None) -> int:
                 elif not tasks:
                     print("No matching tasks.")
                 else:
-                    print("\n".join(_format_task_line(t).lstrip() for t in tasks))
+                    print("\n".join(format_task_line(t, pal, indent="") for t in tasks))
+                return 0
+
+            if args.command == "log":
+                tasks = store.recent_done(limit=args.limit)
+                if args.json:
+                    _print_json(tasks)
+                else:
+                    print(format_log(tasks, pal))
                 return 0
 
             if args.command == "claim":
@@ -205,7 +320,15 @@ def main(argv: list[str] | None = None) -> int:
                 if args.json:
                     _print_json(task)
                 else:
-                    print(f"Claimed {task['id']} as {task['owner']}: {task['title']}")
+                    print(f"Claimed {pal.bold(task['id'])} as {task['owner']}: {task['title']}")
+                return 0
+
+            if args.command == "release":
+                task = store.release_task(args.task_id)
+                if args.json:
+                    _print_json(task)
+                else:
+                    print(f"Released {pal.bold(task['id'])} back to open")
                 return 0
 
             if args.command == "close":
@@ -224,7 +347,7 @@ def main(argv: list[str] | None = None) -> int:
                         if task["unblocked"]
                         else ""
                     )
-                    print(f"Closed {task['id']}{unblocked}")
+                    print(f"{pal.ok('Closed')} {pal.bold(task['id'])}{unblocked}")
                 return 0
 
             if args.command == "send":
@@ -241,6 +364,19 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Sent #{msg['id']} [{msg['kind']}] {msg['sender']}->{msg['recipient']}")
                 return 0
 
+            if args.command == "reply":
+                msg = store.reply_message(
+                    msg_id=args.msg_id,
+                    sender=args.sender,
+                    body=args.body,
+                    kind=args.kind,
+                )
+                if args.json:
+                    _print_json(msg)
+                else:
+                    print(f"Replied #{msg['id']} [{msg['kind']}] {msg['sender']}->{msg['recipient']}")
+                return 0
+
             if args.command == "inbox":
                 msgs = store.inbox(
                     recipient=args.recipient,
@@ -253,10 +389,7 @@ def main(argv: list[str] | None = None) -> int:
                 elif not msgs:
                     print("Inbox empty.")
                 else:
-                    for m in msgs:
-                        ref = f" ({m['task_id']})" if m.get("task_id") else ""
-                        mark = " [read]" if m.get("read_at") else ""
-                        print(f"#{m['id']} [{m['kind']}]{mark} {m['sender']}->{m['recipient']}{ref}: {m['body']}")
+                    print("\n".join(format_message_line(m, pal, indent="") for m in msgs))
                 return 0
 
             if args.command == "prime":
@@ -267,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.json:
                     _print_json(brief)
                 else:
-                    print(_render_prime(brief, diff))
+                    print(format_prime(brief, diff, pal))
                 return 0
 
             if args.command == "status":
