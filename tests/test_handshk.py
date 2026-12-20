@@ -119,6 +119,28 @@ class TestHandshkStore(unittest.TestCase):
         self.assertEqual(len(brief["unread"]), 2)
         self.assertEqual(brief["counts"]["unread"], 5)
 
+    def test_block_cycle_release_and_reply(self) -> None:
+        t1 = self.store.add_task("Step A")
+        t2 = self.store.add_task("Step B")
+        self.store.add_blocker(t2["id"], t1["id"])
+        with self.assertRaises(HandshkError):
+            self.store.add_blocker(t1["id"], t2["id"])
+
+        self.store.claim_task(t1["id"], "antigravity")
+        released = self.store.release_task(t1["id"])
+        self.assertEqual(released["status"], "open")
+        self.assertIsNone(released["owner"])
+
+        msg = self.store.send_message("codex", "antigravity", "Check edge case", task_id=t1["id"])
+        reply = self.store.reply_message(msg["id"], sender="antigravity", body="Handled.")
+        self.assertEqual(reply["recipient"], "codex")
+        self.assertEqual(reply["task_id"], t1["id"])
+
+        detail = self.store.task_detail(t1["id"])
+        self.assertEqual(detail["blocks"], [t2["id"]])
+        self.assertEqual(len(detail["messages"]), 2)
+        self.assertEqual(self.store.integrity_check(), "ok")
+
 
 class TestHandshkCliAndMcp(unittest.TestCase):
     def setUp(self) -> None:
@@ -154,6 +176,48 @@ class TestHandshkCliAndMcp(unittest.TestCase):
         self.assertIn("HANDSHK |", out)
         self.assertIn(t1, out)
         self.assertIn("Start with tests", out)
+        self.assertNotIn("\033[", out)
+
+    def test_cli_bare_show_block_release_reply_log_doctor(self) -> None:
+        # Bare invocation before init prints helpful guide.
+        code, out = self._run_cli()
+        self.assertEqual(code, 0)
+        self.assertIn("handshk init", out)
+
+        self._run_cli("init")
+        _, a_out = self._run_cli("add", "Task A", "--spec", "spec A", "--json")
+        _, b_out = self._run_cli("add", "Task B", "--json")
+        ta = json.loads(a_out)["id"]
+        tb = json.loads(b_out)["id"]
+
+        self.assertEqual(self._run_cli("block", tb, "--by", ta)[0], 0)
+        self.assertEqual(self._run_cli("claim", ta, "--as", "antigravity")[0], 0)
+        self.assertEqual(self._run_cli("release", ta)[0], 0)
+
+        _, m_out = self._run_cli("send", "Ping", "--from", "codex", "--to", "antigravity", "--task", ta, "--json")
+        mid = str(json.loads(m_out)["id"])
+        self.assertEqual(self._run_cli("reply", mid, "Pong", "--from", "antigravity")[0], 0)
+
+        code, show_out = self._run_cli("show", ta)
+        self.assertEqual(code, 0)
+        self.assertIn("spec A", show_out)
+        self.assertIn("Pong", show_out)
+
+        self.assertEqual(self._run_cli("close", ta, "--summary", "Shipped A")[0], 0)
+        code, log_out = self._run_cli("log")
+        self.assertEqual(code, 0)
+        self.assertIn("Shipped A", log_out)
+
+        # Bare invocation after init renders prime.
+        code, bare_out = self._run_cli()
+        self.assertEqual(code, 0)
+        self.assertIn("HANDSHK |", bare_out)
+
+        code, doc_out = self._run_cli("doctor", "--json")
+        self.assertEqual(code, 0)
+        doc = json.loads(doc_out)
+        self.assertTrue(doc["store"]["initialized"])
+        self.assertEqual(doc["store"]["integrity"], "ok")
 
     def test_mcp_protocol_flow(self) -> None:
         store, _ = Store.init(self.root)
