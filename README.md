@@ -55,7 +55,8 @@ Every command supports `--json` for scripts and agents.
 
 | Command | Purpose |
 |---|---|
-| `handshk` | Run `prime` when initialized, or show quick setup hint |
+| `handshk` | Show visual terminal Kanban board when initialized, or setup hint |
+| `handshk board [--width <cols>]` | Display 4-column Kanban board (`READY`, `BLOCKED`, `IN PROGRESS`, `DONE`) |
 | `handshk init` | Create `.handshk/state.db` (WAL mode) |
 | `handshk add "<title>" [--spec] [--blocked-by] [--priority]` | Add a task |
 | `handshk show <id>` | Show full task details, blockers, dependents, and messages |
