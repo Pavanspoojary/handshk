@@ -11,6 +11,7 @@ import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from handshk.cli import _run_setup, main as cli_main
 from handshk.mcp_server import handle_request
@@ -192,6 +193,62 @@ class TestHandshkStore(unittest.TestCase):
         self.assertEqual(lines[1]["data"]["id"], m_old["id"])
         # FTS index stays in sync after archival delete.
         self.assertEqual(self.store.search("Old finished")["tasks"], [])
+
+    def test_archive_interrupt_retry_and_unread_task_context(self) -> None:
+        done_with_unread = self.store.add_task("Closed with unread mail")
+        self.store.close_task(done_with_unread["id"], summary="Done but mail unread")
+        unread_msg = self.store.send_message(
+            "codex", "antigravity", "Follow-up still unread", task_id=done_with_unread["id"]
+        )
+
+        done_clean = self.store.add_task("Closed cleanly")
+        self.store.close_task(done_clean["id"], summary="Ready to archive")
+        read_msg = self.store.send_message("codex", "antigravity", "Old read msg")
+        self.store.ack_messages([read_msg["id"]], recipient="antigravity")
+
+        archive_path = self.root / ".handshk" / "archive.jsonl"
+
+        # 1. Inject failure during append (before os.replace): no corruption, no DB loss.
+        with mock.patch("handshk.store.os.replace", side_effect=OSError("disk interrupted")):
+            with self.assertRaises(OSError):
+                self.store.archive(older_than_days=0)
+        self.assertFalse(archive_path.exists())
+        self.assertEqual(self.store.counts()["done"], 2)
+        self.assertEqual(self.store.counts()["unread"], 1)
+        self.assertEqual(list((self.root / ".handshk").glob(".archive-*.tmp")), [])
+
+        # 2. Simulate crash after JSONL replace and before DB COMMIT via failed commit hook.
+        orig_write = self.store._write_archive_atomic
+
+        def write_then_crash(path: Path, records: list[dict]) -> None:
+            orig_write(path, records)
+            raise RuntimeError("crash before commit")
+
+        with mock.patch.object(self.store, "_write_archive_atomic", side_effect=write_then_crash):
+            with self.assertRaises(RuntimeError):
+                self.store.archive(older_than_days=0)
+        # Archive file has valid records, DB still has rows due to rollback.
+        self.assertTrue(archive_path.is_file())
+        self.assertEqual(self.store.counts()["done"], 2)
+
+        # 3. Retry twice: deduplicates JSONL, removes archived rows, preserves unread context.
+        res1 = self.store.archive(older_than_days=0)
+        res2 = self.store.archive(older_than_days=0)
+        self.assertEqual(res1["archived_tasks"], 1)
+        self.assertEqual(res1["archived_messages"], 1)
+        self.assertEqual(res2["archived_tasks"], 0)
+        self.assertEqual(res2["archived_messages"], 0)
+
+        lines = [json.loads(ln) for ln in archive_path.read_text(encoding="utf-8").splitlines()]
+        keys = [(ln["type"], ln["data"]["id"]) for ln in lines]
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(set(keys), {("task", done_clean["id"]), ("message", read_msg["id"])})
+
+        # Unread message and its referenced task are both retained with intact task_id.
+        still_unread = self.store.inbox(recipient="antigravity")
+        self.assertEqual([m["id"] for m in still_unread], [unread_msg["id"]])
+        self.assertEqual(still_unread[0]["task_id"], done_with_unread["id"])
+        self.assertEqual(self.store.get_task(done_with_unread["id"])["status"], "done")
 
     def test_atomic_claims_ids_and_blocker_cycles(self) -> None:
         t1 = self.store.add_task("Claim race target")
@@ -443,9 +500,16 @@ class TestHandshkCliAndMcp(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(s_out)["tasks"][0]["id"], ta)
 
+        # Task with unread mail is retained so unread messages keep task_id context.
+        code, a_out = self._run_cli("archive", "--days", "0", "--dry-run", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(a_out)["archived_tasks"], 0)
+        self._run_cli("inbox", "--for", "antigravity", "--ids", mid, "--ack", "--json")
+        self._run_cli("inbox", "--for", "codex", "--ack", "--json")
         code, a_out = self._run_cli("archive", "--days", "0", "--dry-run", "--json")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(a_out)["archived_tasks"], 1)
+        self.assertEqual(json.loads(a_out)["archived_messages"], 2)
 
     def test_mcp_protocol_flow(self) -> None:
         store, _ = Store.init(self.root)

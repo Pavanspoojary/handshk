@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -413,47 +415,149 @@ class Store:
 
         return {"tasks": tasks, "messages": messages, "engine": "fts5" if self._fts_enabled else "like"}
 
+    def _read_existing_archive(self, archive_path: Path) -> tuple[list[str], set[tuple[str, Any]]]:
+        """Load complete valid JSONL records from archive_path for idempotent retry."""
+        if not archive_path.is_file():
+            return [], set()
+        valid_lines: list[str] = []
+        seen: set[tuple[str, Any]] = set()
+        for raw in archive_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rec_type = obj.get("type") if isinstance(obj, dict) else None
+            rec_data = obj.get("data") if isinstance(obj, dict) else None
+            rec_id = rec_data.get("id") if isinstance(rec_data, dict) else None
+            if rec_type in ("task", "message") and rec_id is not None:
+                key = (rec_type, rec_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                valid_lines.append(json.dumps(obj))
+        return valid_lines, seen
+
+    def _write_archive_atomic(
+        self,
+        archive_path: Path,
+        records: list[dict[str, Any]],
+    ) -> None:
+        """Atomically persist existing + new unique JSONL records via temp file + fsync + replace."""
+        existing_lines, seen = self._read_existing_archive(archive_path)
+        new_lines: list[str] = []
+        for rec in records:
+            key = (rec["type"], rec["data"]["id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            new_lines.append(json.dumps(rec))
+
+        all_lines = [*existing_lines, *new_lines]
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".archive-", suffix=".tmp", dir=str(archive_path.parent)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                for line in all_lines:
+                    fh.write(line + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, archive_path)
+            if hasattr(os, "O_DIRECTORY"):
+                try:
+                    dir_fd = os.open(archive_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError:
+                    pass
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
     def archive(self, older_than_days: int = 30, dry_run: bool = False) -> dict[str, Any]:
-        """Archive closed tasks and read messages older than N days to .handshk/archive.jsonl."""
+        """Archive closed tasks (without unread mail) and old read messages to .handshk/archive.jsonl."""
         if older_than_days < 0:
             raise HandshkError("older_than_days must be >= 0.")
         cutoff_dt = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=older_than_days)
         cutoff = cutoff_dt.replace(microsecond=0).isoformat()
         archive_path = self.root / DB_DIR / "archive.jsonl"
-
-        old_tasks = [
-            self._row_to_task(r)
-            for r in self._conn.execute(
-                "SELECT * FROM tasks WHERE status = 'done' AND updated_at <= ? ORDER BY updated_at ASC",
-                (cutoff,),
-            ).fetchall()
-        ]
-        old_msgs = [
-            dict(r)
-            for r in self._conn.execute(
-                "SELECT * FROM messages WHERE read_at IS NOT NULL AND read_at <= ? ORDER BY id ASC",
-                (cutoff,),
-            ).fetchall()
-        ]
-
         size_before = self.path.stat().st_size if self.path.is_file() else 0
-        if not dry_run and (old_tasks or old_msgs):
-            with archive_path.open("a", encoding="utf-8") as fh:
-                for t in old_tasks:
-                    fh.write(json.dumps({"type": "task", "data": t}) + "\n")
-                for m in old_msgs:
-                    fh.write(json.dumps({"type": "message", "data": m}) + "\n")
+
+        if dry_run:
+            old_tasks = [
+                self._row_to_task(r)
+                for r in self._conn.execute(
+                    """
+                    SELECT t.* FROM tasks t
+                    WHERE t.status = 'done'
+                      AND t.updated_at <= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM messages m
+                          WHERE m.task_id = t.id AND m.read_at IS NULL
+                      )
+                    ORDER BY t.updated_at ASC
+                    """,
+                    (cutoff,),
+                ).fetchall()
+            ]
+            old_msgs = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM messages WHERE read_at IS NOT NULL AND read_at <= ? ORDER BY id ASC",
+                    (cutoff,),
+                ).fetchall()
+            ]
+        else:
             with self._write_tx():
-                if old_msgs:
-                    m_ids = [m["id"] for m in old_msgs]
-                    ph = ",".join("?" for _ in m_ids)
-                    self._conn.execute(f"DELETE FROM messages WHERE id IN ({ph})", m_ids)
-                if old_tasks:
-                    t_ids = [t["id"] for t in old_tasks]
-                    ph = ",".join("?" for _ in t_ids)
-                    self._conn.execute(f"DELETE FROM tasks WHERE id IN ({ph})", t_ids)
-            # VACUUM cannot run inside an open transaction.
-            self._conn.execute("VACUUM")
+                old_tasks = [
+                    self._row_to_task(r)
+                    for r in self._conn.execute(
+                        """
+                        SELECT t.* FROM tasks t
+                        WHERE t.status = 'done'
+                          AND t.updated_at <= ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM messages m
+                              WHERE m.task_id = t.id AND m.read_at IS NULL
+                          )
+                        ORDER BY t.updated_at ASC
+                        """,
+                        (cutoff,),
+                    ).fetchall()
+                ]
+                old_msgs = [
+                    dict(r)
+                    for r in self._conn.execute(
+                        "SELECT * FROM messages WHERE read_at IS NOT NULL AND read_at <= ? ORDER BY id ASC",
+                        (cutoff,),
+                    ).fetchall()
+                ]
+                if old_tasks or old_msgs:
+                    records = [
+                        *({"type": "task", "data": t} for t in old_tasks),
+                        *({"type": "message", "data": m} for m in old_msgs),
+                    ]
+                    self._write_archive_atomic(archive_path, records)
+                    if old_msgs:
+                        m_ids = [m["id"] for m in old_msgs]
+                        ph = ",".join("?" for _ in m_ids)
+                        self._conn.execute(f"DELETE FROM messages WHERE id IN ({ph})", m_ids)
+                    if old_tasks:
+                        t_ids = [t["id"] for t in old_tasks]
+                        ph = ",".join("?" for _ in t_ids)
+                        self._conn.execute(f"DELETE FROM tasks WHERE id IN ({ph})", t_ids)
+            if old_tasks or old_msgs:
+                # VACUUM cannot run inside an open transaction.
+                self._conn.execute("VACUUM")
         size_after = self.path.stat().st_size if self.path.is_file() else 0
 
         return {
