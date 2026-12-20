@@ -220,6 +220,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--limit", type=int, default=10)
     p_log.add_argument("--json", action="store_true")
 
+    p_search = sub.add_parser("search", help="Search tasks and messages using FTS5")
+    p_search.add_argument("query")
+    p_search.add_argument("--limit", type=int, default=5)
+    p_search.add_argument("--json", action="store_true")
+
+    p_archive = sub.add_parser("archive", help="Archive old closed tasks and read messages to JSONL")
+    p_archive.add_argument("--days", type=int, default=30, help="Archive items older than N days")
+    p_archive.add_argument("--dry-run", action="store_true", help="Preview counts without deleting")
+    p_archive.add_argument("--json", action="store_true")
+
     p_claim = sub.add_parser("claim", help="Claim an unblocked task for an agent")
     p_claim.add_argument("task_id")
     p_claim.add_argument("--as", dest="agent", required=True)
@@ -423,6 +433,44 @@ def main(argv: list[str] | None = None) -> int:
                     _print_json(tasks)
                 else:
                     print(format_log(tasks, pal))
+                return 0
+
+            if args.command == "search":
+                hits = store.search(args.query, limit=args.limit)
+                if args.json:
+                    _print_json(hits)
+                elif not hits["tasks"] and not hits["messages"]:
+                    print(f"No matches for '{args.query}'.")
+                else:
+                    print(
+                        f"{pal.bold('SEARCH')}  '{args.query}'  "
+                        f"{pal.dim('(' + hits['engine'] + ', ' + str(len(hits['tasks'])) + ' tasks, ' + str(len(hits['messages'])) + ' messages)')}"
+                    )
+                    if hits["tasks"]:
+                        print(pal.bold("TASKS:"))
+                        for t in hits["tasks"]:
+                            print(format_task_line(t, pal))
+                            if t.get("summary"):
+                                print(f"    {pal.dim(t['summary'].replace(chr(10), ' ')[:120])}")
+                    if hits["messages"]:
+                        print(pal.bold("MESSAGES:"))
+                        for m in hits["messages"]:
+                            print(format_message_line(m, pal))
+                return 0
+
+            if args.command == "archive":
+                res = store.archive(older_than_days=args.days, dry_run=args.dry_run)
+                if args.json:
+                    _print_json(res)
+                else:
+                    prefix = "DRY RUN" if res["dry_run"] else "ARCHIVED"
+                    print(
+                        f"{pal.bold(prefix)}  tasks:{res['archived_tasks']}  "
+                        f"messages:{res['archived_messages']}  "
+                        f"saved:{res['bytes_saved']}B"
+                    )
+                    if res["archive_path"]:
+                        print(f"  wrote: {res['archive_path']}")
                 return 0
 
             if args.command == "claim":
