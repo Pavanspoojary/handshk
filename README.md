@@ -67,6 +67,19 @@ Every command supports `--json` for scripts and agents.
 | `handshk status` | One-line counts |
 | `handshk mcp [--root <dir>]` | Zero-dependency stdio MCP server |
 
+## Agent Skill (`SKILL.md`)
+
+Install the bundled skill once so Codex, Antigravity, and other agents drive HANDSHK from plain English without manual terminal commands:
+
+```bash
+ln -s "$(pwd)/skills/handshk" ~/.agents/skills/handshk
+ln -s "$(pwd)/skills/handshk" ~/.codex/skills/handshk
+ln -s "$(pwd)/skills/handshk" ~/.gemini/config/skills/handshk
+ln -s "$(pwd)/handshk.py" ~/.local/bin/handshk
+```
+
+Then ask any agent: *"check handshk"*, *"add this task in handshk"*, *"hand this off to codex"*, or *"close hs-1 with a summary"*.
+
 ## MCP Wiring
 
 Expose `handshk_prime`, `handshk_ready`, `handshk_add`, `handshk_claim`, `handshk_send`, `handshk_inbox`, and `handshk_close` to any MCP-compatible agent:
