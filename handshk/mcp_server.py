@@ -105,7 +105,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "handshk_search",
-        "description": "Search past tasks, summaries, files, and mailbox messages using FTS5 and return only top matches.",
+        "description": "Search past tasks, summaries, files, and mailbox messages (FTS5 with escaped LIKE fallback) and return only top matches.",
         "inputSchema": {
             "type": "object",
             "properties": {

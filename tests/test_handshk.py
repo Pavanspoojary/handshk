@@ -166,6 +166,31 @@ class TestHandshkStore(unittest.TestCase):
         self.assertEqual(self.store.search("nonexistent_xyz")["tasks"], [])
         self.assertNotIn(t2["id"], [t["id"] for t in self.store.search("oauth")["tasks"]])
 
+        # Punctuation-only query falls back to LIKE and accurately reports engine="like".
+        pct_task = self.store.add_task("100% literal match")
+        self.store.add_task("1000 unrelated task")
+        und_task = self.store.add_task("foo_bar literal")
+        self.store.add_task("fooxbar unrelated")
+        bs_task = self.store.add_task(r"path\to\file")
+        self.store.add_task("pathXtoXfile unrelated")
+        self.store.send_message("codex", "antigravity", "Coverage 100% ok")
+        self.store.send_message("codex", "antigravity", "Coverage 1000 ok")
+
+        pct_hit = self.store.search("%", limit=5)
+        self.assertEqual(pct_hit["engine"], "like")
+        self.assertEqual([t["id"] for t in pct_hit["tasks"]], [pct_task["id"]])
+        self.assertEqual(len(pct_hit["messages"]), 1)
+
+        # Forced unavailable FTS5 reports backend='like' and escapes %, _, and \.
+        self.store._fts_enabled = False
+        self.assertEqual(self.store.search_backend, "like")
+        self.assertEqual([t["id"] for t in self.store.search("100%", limit=5)["tasks"]], [pct_task["id"]])
+        self.assertEqual([t["id"] for t in self.store.search("foo_bar", limit=5)["tasks"]], [und_task["id"]])
+        self.assertEqual([t["id"] for t in self.store.search(r"path\to\file", limit=5)["tasks"]], [bs_task["id"]])
+        # Ordinary query & limit respected on LIKE fallback.
+        self.assertEqual(len(self.store.search("literal", limit=1)["tasks"]), 1)
+        self.assertEqual(self.store.search("literal", limit=1)["engine"], "like")
+
     def test_archive_dry_run_and_jsonl_compaction(self) -> None:
         old_t = self.store.add_task("Old finished task")
         self.store.close_task(old_t["id"], summary="Done long ago")
@@ -496,6 +521,7 @@ class TestHandshkCliAndMcp(unittest.TestCase):
         doc = json.loads(doc_out)
         self.assertTrue(doc["store"]["initialized"])
         self.assertEqual(doc["store"]["integrity"], "ok")
+        self.assertIn(doc["store"]["search_backend"], ("fts5", "like"))
 
         code, s_out = self._run_cli("search", "Shipped", "--json")
         self.assertEqual(code, 0)

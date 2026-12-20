@@ -189,6 +189,7 @@ def _run_doctor() -> dict[str, Any]:
                 "root": str(root),
                 "db": str(store.path),
                 "integrity": store.integrity_check(),
+                "search_backend": store.search_backend,
                 "counts": store.counts(),
             }
     return {
@@ -213,6 +214,7 @@ def _print_doctor(report: dict[str, Any], pal: Palette) -> None:
         c = store["counts"]
         integrity = ok_tag if store["integrity"] == "ok" else pal.warn(store["integrity"])
         print(f"  store:  {store['db']} ({integrity})")
+        print(f"  search: {store.get('search_backend', 'unknown')}")
         print(
             f"  state:  ready:{c['ready']} active:{c['in_progress']} "
             f"open:{c['open']} done:{c['done']} unread:{c['unread']}"
@@ -275,7 +277,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--limit", type=int, default=10)
     p_log.add_argument("--json", action="store_true")
 
-    p_search = sub.add_parser("search", help="Search tasks and messages using FTS5")
+    p_search = sub.add_parser("search", help="Search tasks and messages (FTS5 with escaped LIKE fallback)")
     p_search.add_argument("query")
     p_search.add_argument("--limit", type=int, default=5)
     p_search.add_argument("--json", action="store_true")

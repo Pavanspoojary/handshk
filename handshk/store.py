@@ -123,6 +123,11 @@ def _fts_query(raw: str) -> str:
     return " AND ".join(f'"{t}"*' for t in tokens)
 
 
+def _escape_like(raw: str) -> str:
+    """Escape SQLite LIKE wildcards using backslash as the escape character."""
+    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class HandshkError(RuntimeError):
     """Domain error raised for invalid state transitions or missing items."""
 
@@ -183,8 +188,11 @@ class Store:
         try:
             self._conn.executescript(FTS_SCHEMA)
             self._fts_enabled = True
-        except sqlite3.OperationalError:
-            return
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "no such module" in msg or "fts5" in msg:
+                return
+            raise
         # Backfill existing rows once if FTS index is out of sync (e.g. upgraded DB).
         t_count = self._conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
         ft_count = self._conn.execute("SELECT COUNT(*) FROM tasks_fts").fetchone()[0]
@@ -353,8 +361,13 @@ class Store:
         row = self._conn.execute("PRAGMA integrity_check").fetchone()
         return str(row[0]) if row else "unknown"
 
-    def search(self, query: str, limit: int = 5) -> dict[str, list[dict[str, Any]]]:
-        """Search tasks and mailbox messages using FTS5 (LIKE fallback if unavailable)."""
+    @property
+    def search_backend(self) -> str:
+        """Return the active default search backend ('fts5' or 'like')."""
+        return "fts5" if self._fts_enabled else "like"
+
+    def search(self, query: str, limit: int = 5) -> dict[str, Any]:
+        """Search tasks and mailbox messages using FTS5 (escaped LIKE fallback if unavailable)."""
         query = query.strip()
         if not query:
             raise HandshkError("Search query cannot be empty.")
@@ -364,6 +377,7 @@ class Store:
         messages: list[dict[str, Any]] = []
 
         if self._fts_enabled and fts_expr:
+            engine = "fts5"
             t_rows = self._conn.execute(
                 """
                 SELECT t.*
@@ -390,11 +404,15 @@ class Store:
             ).fetchall()
             messages = [dict(r) for r in m_rows]
         else:
-            like = f"%{query}%"
+            engine = "like"
+            like = f"%{_escape_like(query)}%"
             t_rows = self._conn.execute(
                 """
                 SELECT * FROM tasks
-                WHERE title LIKE ? OR spec LIKE ? OR summary LIKE ? OR files LIKE ?
+                WHERE title LIKE ? ESCAPE '\\'
+                   OR spec LIKE ? ESCAPE '\\'
+                   OR summary LIKE ? ESCAPE '\\'
+                   OR files LIKE ? ESCAPE '\\'
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
@@ -405,7 +423,9 @@ class Store:
             m_rows = self._conn.execute(
                 """
                 SELECT * FROM messages
-                WHERE body LIKE ? OR sender LIKE ? OR recipient LIKE ?
+                WHERE body LIKE ? ESCAPE '\\'
+                   OR sender LIKE ? ESCAPE '\\'
+                   OR recipient LIKE ? ESCAPE '\\'
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -413,7 +433,7 @@ class Store:
             ).fetchall()
             messages = [dict(r) for r in m_rows]
 
-        return {"tasks": tasks, "messages": messages, "engine": "fts5" if self._fts_enabled else "like"}
+        return {"tasks": tasks, "messages": messages, "engine": engine}
 
     def _read_existing_archive(self, archive_path: Path) -> tuple[list[str], set[tuple[str, Any]]]:
         """Load complete valid JSONL records from archive_path for idempotent retry."""
