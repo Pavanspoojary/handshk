@@ -178,6 +178,69 @@ class Store:
             raise HandshkError(f"Task not found: {task_id}")
         return self._row_to_task(row)
 
+    def task_detail(self, task_id: str) -> dict[str, Any]:
+        """Return full task record with dependents and linked messages."""
+        task = self.get_task(task_id)
+        dependents = [
+            r["task_id"]
+            for r in self._conn.execute(
+                "SELECT task_id FROM deps WHERE blocker_id = ? ORDER BY task_id",
+                (task_id,),
+            ).fetchall()
+        ]
+        messages = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT * FROM messages WHERE task_id = ? ORDER BY id ASC",
+                (task_id,),
+            ).fetchall()
+        ]
+        task["blocks"] = dependents
+        task["messages"] = messages
+        return task
+
+    def add_blocker(self, task_id: str, blocker_id: str) -> dict[str, Any]:
+        """Link blocker_id as a prerequisite of task_id with cycle detection."""
+        blocker_id = blocker_id.strip()
+        with self._conn:
+            self.get_task(task_id)
+            self.get_task(blocker_id)
+            if task_id == blocker_id or self._has_path(blocker_id, task_id):
+                raise HandshkError(f"Dependency cycle detected: {task_id} -> {blocker_id}")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO deps (task_id, blocker_id) VALUES (?, ?)",
+                (task_id, blocker_id),
+            )
+        return self.get_task(task_id)
+
+    def release_task(self, task_id: str) -> dict[str, Any]:
+        """Release a claimed task back to open state."""
+        with self._conn:
+            task = self.get_task(task_id)
+            if task["status"] == "done":
+                raise HandshkError(f"Task {task_id} is already done.")
+            self._conn.execute(
+                "UPDATE tasks SET status = 'open', owner = NULL, updated_at = ? WHERE id = ?",
+                (_now(), task_id),
+            )
+        return self.get_task(task_id)
+
+    def recent_done(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Return recently closed tasks (compressed memory ledger)."""
+        rows = self._conn.execute(
+            """
+            SELECT * FROM tasks WHERE status = 'done'
+            ORDER BY updated_at DESC, id DESC
+            LIMIT ?
+            """,
+            (max(1, limit),),
+        ).fetchall()
+        return [self._row_to_task(r) for r in rows]
+
+    def integrity_check(self) -> str:
+        row = self._conn.execute("PRAGMA integrity_check").fetchone()
+        return str(row[0]) if row else "unknown"
+
     def _has_path(self, start: str, target: str) -> bool:
         seen: set[str] = set()
         stack = [start]
@@ -387,6 +450,27 @@ class Store:
         ).fetchone()
         return dict(row)
 
+    def reply_message(
+        self,
+        msg_id: int,
+        sender: str,
+        body: str,
+        kind: str = "note",
+    ) -> dict[str, Any]:
+        """Reply to an existing message, routing back to its sender and task."""
+        orig = self._conn.execute(
+            "SELECT * FROM messages WHERE id = ?", (msg_id,)
+        ).fetchone()
+        if not orig:
+            raise HandshkError(f"Message not found: #{msg_id}")
+        return self.send_message(
+            sender=sender,
+            recipient=orig["sender"],
+            body=body,
+            kind=kind,
+            task_id=orig["task_id"],
+        )
+
     def inbox(
         self,
         recipient: str | None = None,
@@ -455,17 +539,7 @@ class Store:
         """Return compact project briefing designed for minimal token cost."""
         active = self.list_tasks(status="in_progress", limit=limit)
         ready = self.ready_tasks(limit=limit)
-        recent_done = [
-            self._row_to_task(r)
-            for r in self._conn.execute(
-                """
-                SELECT * FROM tasks WHERE status = 'done'
-                ORDER BY updated_at DESC, id DESC
-                LIMIT ?
-                """,
-                (max(1, limit),),
-            ).fetchall()
-        ]
+        recent_done = self.recent_done(limit=limit)
         unread = self.inbox(recipient=agent, include_read=False, ack=False, limit=limit)
         return {
             "counts": self.counts(),
