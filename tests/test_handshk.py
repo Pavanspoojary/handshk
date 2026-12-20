@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -518,6 +519,120 @@ class TestHandshkCliAndMcp(unittest.TestCase):
             self.assertFalse((fake_home / ".qwen").exists())
             self.assertFalse((fake_home / ".copilot").exists())
             self.assertIsNotNone(result["initialized_db"])
+
+    def test_installers_protect_unrelated_files_dirs_and_symlinks(self) -> None:
+        repo = Path(__file__).resolve().parent.parent
+        # 1. Python _run_setup: fresh, rerun, file, dir, unrelated symlink.
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw).resolve()
+            bin_dir = home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            (home / ".codex" / "skills").mkdir(parents=True)
+            (home / ".cursor" / "skills").mkdir(parents=True)
+            (home / ".qwen" / "skills").mkdir(parents=True)
+
+            # Conflicts
+            unrelated_bin = bin_dir / "handshk"
+            unrelated_bin.write_text("keep-me", encoding="utf-8")
+            unrelated_dir = home / ".codex" / "skills" / "handshk"
+            unrelated_dir.mkdir()
+            (unrelated_dir / "marker.txt").write_text("dir-data", encoding="utf-8")
+            other_target = home / "other-skill"
+            other_target.mkdir()
+            unrelated_link = home / ".cursor" / "skills" / "handshk"
+            unrelated_link.symlink_to(other_target)
+            unrelated_file = home / ".qwen" / "skills" / "handshk"
+            unrelated_file.write_text("file-data", encoding="utf-8")
+
+            res1 = _run_setup(home=home, bin_dir=bin_dir)
+            self.assertEqual(unrelated_bin.read_text(encoding="utf-8"), "keep-me")
+            self.assertEqual((unrelated_dir / "marker.txt").read_text(encoding="utf-8"), "dir-data")
+            self.assertEqual(unrelated_link.readlink(), other_target)
+            self.assertEqual(unrelated_file.read_text(encoding="utf-8"), "file-data")
+            self.assertTrue((bin_dir / "handshake").is_symlink())
+            self.assertTrue((home / ".agents" / "skills" / "handshk" / "SKILL.md").is_file())
+            self.assertGreaterEqual(len(res1["conflicts"]), 4)
+
+            # Managed rerun succeeds cleanly while preserving conflicts.
+            res2 = _run_setup(home=home, bin_dir=bin_dir)
+            self.assertIn(str(bin_dir / "handshake"), res2["bins"])
+            self.assertIn(str(home / ".agents" / "skills" / "handshk"), res2["skills"])
+            self.assertGreaterEqual(len(res2["conflicts"]), 4)
+
+        # 2. npm scripts/postinstall.js
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw)
+            (home / ".codex" / "skills").mkdir(parents=True)
+            (home / ".cursor" / "skills").mkdir(parents=True)
+            (home / ".qwen" / "skills").mkdir(parents=True)
+            other_target = home / "other"
+            other_target.mkdir()
+            (home / ".codex" / "skills" / "handshk").mkdir()
+            (home / ".cursor" / "skills" / "handshk").symlink_to(other_target)
+            (home / ".qwen" / "skills" / "handshk").write_text("keep", encoding="utf-8")
+
+            env = {**os.environ, "HOME": str(home)}
+            p1 = subprocess.run(
+                ["node", str(repo / "scripts" / "postinstall.js")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            p2 = subprocess.run(
+                ["node", str(repo / "scripts" / "postinstall.js")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("conflict skipped", p1.stderr)
+            self.assertIn("linked skill", p2.stdout)
+            self.assertTrue((home / ".codex" / "skills" / "handshk").is_dir())
+            self.assertFalse((home / ".codex" / "skills" / "handshk").is_symlink())
+            self.assertEqual((home / ".cursor" / "skills" / "handshk").readlink(), other_target)
+            self.assertEqual((home / ".qwen" / "skills" / "handshk").read_text(encoding="utf-8"), "keep")
+            self.assertTrue((home / ".agents" / "skills" / "handshk" / "SKILL.md").is_file())
+
+        # 3. install.sh
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw)
+            bin_dir = home / "bin"
+            bin_dir.mkdir()
+            (home / ".codex" / "skills").mkdir(parents=True)
+            (home / ".cursor" / "skills").mkdir(parents=True)
+            (home / ".qwen" / "skills").mkdir(parents=True)
+            other_target = home / "other"
+            other_target.mkdir()
+            (bin_dir / "handshk").write_text("keep-bin", encoding="utf-8")
+            (home / ".codex" / "skills" / "handshk").mkdir()
+            (home / ".cursor" / "skills" / "handshk").symlink_to(other_target)
+            (home / ".qwen" / "skills" / "handshk").write_text("keep-skill", encoding="utf-8")
+
+            env = {**os.environ, "HOME": str(home), "HANDSHK_BIN_DIR": str(bin_dir)}
+            s1 = subprocess.run(
+                ["bash", str(repo / "install.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            s2 = subprocess.run(
+                ["bash", str(repo / "install.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("Conflict skipped", s1.stderr)
+            self.assertIn("Linked skill", s2.stdout)
+            self.assertEqual((bin_dir / "handshk").read_text(encoding="utf-8"), "keep-bin")
+            self.assertTrue((bin_dir / "handshake").is_symlink())
+            self.assertTrue((home / ".codex" / "skills" / "handshk").is_dir())
+            self.assertFalse((home / ".codex" / "skills" / "handshk").is_symlink())
+            self.assertEqual((home / ".cursor" / "skills" / "handshk").readlink(), other_target)
+            self.assertEqual((home / ".qwen" / "skills" / "handshk").read_text(encoding="utf-8"), "keep-skill")
+            self.assertTrue((home / ".agents" / "skills" / "handshk" / "SKILL.md").is_file())
 
     def test_tui_state_navigation_and_grouping(self) -> None:
         store, _ = Store.init(self.root)

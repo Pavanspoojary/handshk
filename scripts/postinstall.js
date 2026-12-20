@@ -47,6 +47,20 @@ const targets = [
 ];
 
 const linkType = process.platform === "win32" ? "junction" : "dir";
+const skillSrcResolved = path.resolve(skillSrc);
+
+function isManagedLink(linkPath) {
+  const raw = fs.readlinkSync(linkPath);
+  if (raw === skillSrc || path.resolve(raw) === skillSrcResolved) {
+    return true;
+  }
+  const resolved = path.isAbsolute(raw) ? raw : path.resolve(path.dirname(linkPath), raw);
+  try {
+    return fs.realpathSync(resolved) === fs.realpathSync(skillSrcResolved);
+  } catch {
+    return path.resolve(resolved) === skillSrcResolved;
+  }
+}
 
 for (const { marker, dest } of targets) {
   if (!fs.existsSync(marker)) continue;
@@ -55,9 +69,15 @@ for (const { marker, dest } of targets) {
     const link = path.join(dest, "handshk");
     try {
       const stat = fs.lstatSync(link);
-      if (stat.isSymbolicLink() || stat.isFile()) {
+      if (stat.isSymbolicLink()) {
+        if (!isManagedLink(link)) {
+          console.warn(`handshk: conflict skipped (unrelated symlink) -> ${link}`);
+          continue;
+        }
         fs.unlinkSync(link);
       } else {
+        const kind = stat.isDirectory() ? "directory" : "file";
+        console.warn(`handshk: conflict skipped (existing ${kind}) -> ${link}`);
         continue;
       }
     } catch (err) {

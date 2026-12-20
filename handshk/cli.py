@@ -98,6 +98,28 @@ def _detected_skill_targets(home: Path) -> list[tuple[str, Path]]:
     return detected
 
 
+def _safe_managed_symlink(link: Path, target: Path) -> tuple[bool, str | None]:
+    """Create or refresh a symlink only when absent or already pointing to target."""
+    target_resolved = target.resolve()
+    if link.is_symlink():
+        raw = link.readlink()
+        resolved = raw if raw.is_absolute() else (link.parent / raw)
+        try:
+            same = raw == target or resolved.resolve() == target_resolved
+        except OSError:
+            same = raw == target
+        if not same:
+            return False, f"{link} points to unrelated target {raw}"
+        link.unlink()
+        link.symlink_to(target)
+        return True, None
+    if link.exists():
+        kind = "directory" if link.is_dir() else "file"
+        return False, f"{link} already exists as a {kind}"
+    link.symlink_to(target)
+    return True, None
+
+
 def _run_setup(home: Path | None = None, bin_dir: Path | None = None, init_cwd: bool = False) -> dict[str, Any]:
     """Install CLI aliases (handshk, handshake) and agent skill symlinks."""
     repo = _repo_root()
@@ -114,23 +136,24 @@ def _run_setup(home: Path | None = None, bin_dir: Path | None = None, init_cwd: 
     entry.chmod(entry.stat().st_mode | 0o111)
     target_bin.mkdir(parents=True, exist_ok=True)
     linked_bins: list[str] = []
+    conflicts: list[str] = []
     for name in ("handshk", "handshake"):
         link = target_bin / name
-        if link.is_symlink() or link.exists():
-            link.unlink()
-        link.symlink_to(entry)
-        linked_bins.append(str(link))
+        ok, err = _safe_managed_symlink(link, entry)
+        if ok:
+            linked_bins.append(str(link))
+        elif err:
+            conflicts.append(err)
 
     linked_skills: list[str] = []
     for _, sroot in _detected_skill_targets(target_home):
         sroot.mkdir(parents=True, exist_ok=True)
         link = sroot / "handshk"
-        if link.is_symlink() or link.is_file():
-            link.unlink()
-        elif link.exists():
-            continue
-        link.symlink_to(skill_src)
-        linked_skills.append(str(link))
+        ok, err = _safe_managed_symlink(link, skill_src)
+        if ok:
+            linked_skills.append(str(link))
+        elif err:
+            conflicts.append(err)
 
     initialized_db: str | None = None
     if init_cwd:
@@ -143,6 +166,7 @@ def _run_setup(home: Path | None = None, bin_dir: Path | None = None, init_cwd: 
     return {
         "bins": linked_bins,
         "skills": linked_skills,
+        "conflicts": conflicts,
         "initialized_db": initialized_db,
         "bin_on_path": shutil.which("handshk") is not None,
     }
@@ -371,6 +395,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  cli:   {pal.ok(b)}")
                 for s in result["skills"]:
                     print(f"  skill: {pal.ok(s)}")
+                for c in result["conflicts"]:
+                    print(f"  {pal.warn('conflict:')} {c}")
                 if result["initialized_db"]:
                     print(f"  store: {pal.ok(result['initialized_db'])}")
                 if not result["bin_on_path"]:
