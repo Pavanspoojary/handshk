@@ -57,6 +57,47 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+# (doctor label, marker path relative to home, skills dir relative to home)
+AGENT_SKILL_TARGETS: tuple[tuple[str, str, str], ...] = (
+    ("agents", "", ".agents/skills"),
+    ("claude", ".claude", ".claude/skills"),
+    ("codex", ".codex", ".codex/skills"),
+    ("gemini", ".gemini", ".gemini/skills"),
+    ("gemini-config", ".gemini/config", ".gemini/config/skills"),
+    ("antigravity", ".gemini/antigravity", ".gemini/antigravity/skills"),
+    ("cursor", ".cursor", ".cursor/skills"),
+    ("opencode", ".config/opencode", ".config/opencode/skills"),
+    ("copilot", ".copilot", ".copilot/skills"),
+    ("windsurf", ".codeium/windsurf", ".codeium/windsurf/skills"),
+    ("windsurf-home", ".windsurf", ".windsurf/skills"),
+    ("cline", ".cline", ".cline/skills"),
+    ("roo", ".roo", ".roo/skills"),
+    ("kiro", ".kiro", ".kiro/skills"),
+    ("trae", ".trae", ".trae/skills"),
+    ("qwen", ".qwen", ".qwen/skills"),
+    ("continue", ".continue", ".continue/skills"),
+    ("codebuddy", ".codebuddy", ".codebuddy/skills"),
+    ("commandcode", ".commandcode", ".commandcode/skills"),
+    ("zencoder", ".zencoder", ".zencoder/skills"),
+    ("aider-desk", ".aider-desk", ".aider-desk/skills"),
+    ("goose", ".config/goose", ".config/goose/skills"),
+    ("augment", ".augment", ".augment/skills"),
+    ("junie", ".junie", ".junie/skills"),
+    ("factory", ".factory", ".factory/skills"),
+    ("amp", ".config/amp", ".config/amp/skills"),
+    ("kilocode", ".kilocode", ".kilocode/skills"),
+)
+
+
+def _detected_skill_targets(home: Path) -> list[tuple[str, Path]]:
+    detected: list[tuple[str, Path]] = []
+    for name, marker_rel, dest_rel in AGENT_SKILL_TARGETS:
+        marker = home / marker_rel if marker_rel else home
+        if marker.is_dir():
+            detected.append((name, home / dest_rel))
+    return detected
+
+
 def _run_setup(home: Path | None = None, bin_dir: Path | None = None, init_cwd: bool = False) -> dict[str, Any]:
     """Install CLI aliases (handshk, handshake) and agent skill symlinks."""
     repo = _repo_root()
@@ -80,21 +121,14 @@ def _run_setup(home: Path | None = None, bin_dir: Path | None = None, init_cwd: 
         link.symlink_to(entry)
         linked_bins.append(str(link))
 
-    skill_roots = [target_home / ".agents" / "skills"]
-    for marker, dest in (
-        (target_home / ".codex", target_home / ".codex" / "skills"),
-        (target_home / ".gemini" / "config", target_home / ".gemini" / "config" / "skills"),
-        (target_home / ".claude", target_home / ".claude" / "skills"),
-    ):
-        if marker.is_dir():
-            skill_roots.append(dest)
-
     linked_skills: list[str] = []
-    for sroot in skill_roots:
+    for _, sroot in _detected_skill_targets(target_home):
         sroot.mkdir(parents=True, exist_ok=True)
         link = sroot / "handshk"
-        if link.is_symlink() or link.exists():
+        if link.is_symlink() or link.is_file():
             link.unlink()
+        elif link.exists():
+            continue
         link.symlink_to(skill_src)
         linked_skills.append(str(link))
 
@@ -120,12 +154,10 @@ def _run_doctor() -> dict[str, Any]:
     cli_path = shutil.which("handshk")
     git_head = head_short(root or cwd)
     home = Path.home()
-    skill_paths = {
-        "agents": str(home / ".agents/skills/handshk/SKILL.md"),
-        "codex": str(home / ".codex/skills/handshk/SKILL.md"),
-        "gemini": str(home / ".gemini/config/skills/handshk/SKILL.md"),
+    skills = {
+        name: (sroot / "handshk" / "SKILL.md").is_file()
+        for name, sroot in _detected_skill_targets(home)
     }
-    skills = {name: Path(p).is_file() for name, p in skill_paths.items()}
     db_info: dict[str, Any] = {"initialized": False}
     if root is not None:
         with Store(root) as store:
