@@ -1,0 +1,39 @@
+{
+  "name": "handshk",
+  "version": "0.1.0",
+  "description": "Minimal, low-token task graph and handoff mailbox for coding agents.",
+  "license": "MIT",
+  "bin": {
+    "handshk": "./bin/handshk.js",
+    "handshake": "./bin/handshk.js"
+  },
+  "files": [
+    "bin/",
+    "scripts/",
+    "handshk/*.py",
+    "handshk.py",
+    "skills/",
+    "install.sh",
+    "README.md"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/postinstall.js",
+    "test": "python3 -m unittest discover -s tests -v"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Pavanspoojary/handshk.git"
+  },
+  "keywords": [
+    "ai-agents",
+    "codex",
+    "mcp",
+    "handoff",
+    "kanban",
+    "cli",
+    "task-graph"
+  ]
+}
