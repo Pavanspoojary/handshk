@@ -56,9 +56,14 @@ Run `handshk` if it is on `PATH`. If not found, report that `handshk` is missing
    ```
    Keep summaries under 2 sentences so future `prime` calls stay cheap.
 
+7. **Search past memory on large projects (FTS5, top matches only):**
+   ```bash
+   handshk search "<keyword>" --limit 5 --json
+   ```
+
 ## Rules
 
 - Prefer `--json` when parsing IDs or task fields.
 - Reference `git diff` / commit SHAs instead of pasting full source files into messages.
 - Do not duplicate live task logs or message history into `AGENTS.md`.
-- If MCP tools (`handshk_prime`, `handshk_ready`, `handshk_add`, `handshk_claim`, `handshk_send`, `handshk_inbox`, `handshk_close`) are already attached, call them directly instead of shelling out.
+- If MCP tools (`handshk_prime`, `handshk_ready`, `handshk_add`, `handshk_claim`, `handshk_send`, `handshk_inbox`, `handshk_close`, `handshk_search`) are already attached, call them directly instead of shelling out.
