@@ -11,10 +11,10 @@ from .git_ctx import head_short
 from .store import HandshkError, Store
 
 COL_META = (
-    ("READY", "ready"),
-    ("BLOCKED", "blocked"),
-    ("IN PROGRESS", "in_progress"),
-    ("DONE", "done"),
+    ("READY", "ready", "○"),
+    ("BLOCKED", "blocked", "◆"),
+    ("IN PROGRESS", "in_progress", "●"),
+    ("DONE", "done", "✓"),
 )
 
 
@@ -44,7 +44,7 @@ class TuiState:
     col: int = 0
     row: int = 0
     view: str = "board"  # "board" | "detail" | "inbox"
-    status_msg: str = "Arrows/hjkl move | a add | c claim | r release | d close | m msg | i inbox | q quit"
+    status_msg: str = "[arrows] move  [a] add  [c] claim  [d] close  [r] release  [b] block  [m] msg  [i] inbox  [Enter] open  [q] quit"
     default_agent: str = "antigravity"
     tasks: list[dict[str, Any]] = field(default_factory=list)
     columns: list[list[dict[str, Any]]] = field(default_factory=lambda: [[], [], [], []])
@@ -120,12 +120,14 @@ def _init_colors() -> dict[str, int]:
         "default": 0,
         "header": curses.A_BOLD,
         "dim": curses.A_DIM,
-        "selected": curses.A_REVERSE | curses.A_BOLD,
+        "selected": curses.A_BOLD,
+        "selected_border": curses.A_BOLD,
         "ready": curses.A_BOLD,
         "blocked": curses.A_BOLD,
         "in_progress": curses.A_BOLD,
         "done": curses.A_BOLD,
         "alert": curses.A_BOLD,
+        "keycap": curses.A_BOLD,
     }
     if not curses.has_colors():
         return pairs
@@ -139,11 +141,49 @@ def _init_colors() -> dict[str, int]:
     curses.init_pair(2, curses.COLOR_YELLOW, bg)
     curses.init_pair(3, curses.COLOR_GREEN, bg)
     curses.init_pair(4, curses.COLOR_RED, bg)
+    curses.init_pair(5, curses.COLOR_MAGENTA, bg)
     pairs["in_progress"] = curses.color_pair(1) | curses.A_BOLD
+    pairs["selected_border"] = curses.color_pair(1) | curses.A_BOLD
     pairs["blocked"] = curses.color_pair(2) | curses.A_BOLD
     pairs["done"] = curses.color_pair(3) | curses.A_BOLD
     pairs["alert"] = curses.color_pair(4) | curses.A_BOLD
+    pairs["keycap"] = curses.color_pair(5) | curses.A_BOLD
     return pairs
+
+
+def _progress_bar(done: int, total: int, width: int = 12) -> str:
+    if total <= 0:
+        return f"[{'░' * width}] 0%"
+    filled = max(0, min(width, round((done / total) * width)))
+    pct = round((done / total) * 100)
+    return f"[{'█' * filled}{'░' * (width - filled)}] {pct}%"
+
+
+def _draw_box(
+    win: curses.window,
+    y: int,
+    x: int,
+    h: int,
+    w: int,
+    attr: int,
+    title: str = "",
+    title_attr: int = 0,
+) -> None:
+    if h < 2 or w < 4:
+        return
+    inner = w - 2
+    if title:
+        label = _clip(f" {title} ", inner - 2)
+        fill = max(0, inner - 1 - len(label))
+        _safe_addstr(win, y, x, "╭─", attr)
+        _safe_addstr(win, y, x + 2, label, title_attr or attr)
+        _safe_addstr(win, y, x + 2 + len(label), "─" * fill + "╮", attr)
+    else:
+        _safe_addstr(win, y, x, "╭" + "─" * inner + "╮", attr)
+    for row in range(y + 1, y + h - 1):
+        _safe_addstr(win, row, x, "│", attr)
+        _safe_addstr(win, row, x + w - 1, "│", attr)
+    _safe_addstr(win, y + h - 1, x, "╰" + "─" * inner + "╯", attr)
 
 
 def _prompt(stdscr: curses.window, label: str, initial: str = "") -> str | None:
@@ -185,88 +225,152 @@ def _draw_board(
     state: TuiState,
     colors: dict[str, int],
 ) -> list[tuple[int, int, int, int, int, int]]:
-    """Draw 4-column board. Returns clickable hit boxes (y1,y2,x1,x2,col,row)."""
+    """Draw rounded-card 4-column Kanban board. Returns clickable hit boxes."""
     max_y, max_x = stdscr.getmaxyx()
     hits: list[tuple[int, int, int, int, int, int]] = []
     c = state.counts
-    title = (
-        f" HANDSHK  ready:{c.get('ready', 0)}  active:{c.get('in_progress', 0)}  "
-        f"open:{c.get('open', 0)}  done:{c.get('done', 0)}  unread:{c.get('unread', 0)} "
+    total = c.get("open", 0) + c.get("in_progress", 0) + c.get("done", 0)
+    bar = _progress_bar(c.get("done", 0), total, width=10)
+    blocked_n = max(0, c.get("open", 0) - c.get("ready", 0))
+    _safe_addstr(stdscr, 0, 1, "HANDSHK", colors["header"])
+    _safe_addstr(
+        stdscr,
+        0,
+        10,
+        bar,
+        colors["done"] if total > 0 and c.get("done", 0) == total else colors["in_progress"],
     )
-    _safe_addstr(stdscr, 0, 0, title, colors["header"])
+    stats = (
+        f"ready:{c.get('ready', 0)}  blocked:{blocked_n}  "
+        f"active:{c.get('in_progress', 0)}  done:{c.get('done', 0)}  "
+        f"unread:{c.get('unread', 0)}"
+    )
+    _safe_addstr(stdscr, 0, 10 + len(bar) + 2, stats, colors["dim"])
 
-    if max_x < 60 or max_y < 10:
-        _safe_addstr(stdscr, 2, 1, "Terminal too small. Resize to at least 60x10.", colors["alert"])
+    if max_x < 68 or max_y < 14:
+        _safe_addstr(stdscr, 2, 1, "Terminal too small. Resize to at least 68x14.", colors["alert"])
         return hits
 
     n_cols = len(COL_META)
-    col_w = max(14, (max_x - 1) // n_cols)
-    inner_w = col_w - 2
+    gutter = 1
+    usable = min(max_x - 2, 148)
+    col_w = max(16, (usable - gutter * (n_cols - 1)) // n_cols)
+    total_board_w = col_w * n_cols + gutter * (n_cols - 1)
+    board_x = 1
     board_top = 2
-    mailbox_h = 3 if state.unread and max_y >= 16 else 1
-    board_bottom = max_y - mailbox_h - 3
+    mb_h = 5 if state.unread and max_y >= 20 else 3
+    board_h = max(8, max_y - board_top - mb_h - 2)
+    board_bottom = board_top + board_h
 
-    for ci, (label, key) in enumerate(COL_META):
-        x = ci * col_w
+    for ci, (label, key, glyph) in enumerate(COL_META):
+        x = board_x + ci * (col_w + gutter)
         items = state.columns[ci]
-        hdr_text = f" {label} ({len(items)}) ".center(col_w - 1)
-        hdr_attr = colors[key]
-        if ci == state.col:
-            hdr_attr |= curses.A_UNDERLINE
-        _safe_addstr(stdscr, board_top, x, hdr_text, hdr_attr)
-        _safe_addstr(stdscr, board_top + 1, x, "-" * (col_w - 1), colors["dim"])
+        col_active = ci == state.col
+        col_border_attr = colors[key] if col_active else colors["dim"]
+        _draw_box(stdscr, board_top, x, board_h, col_w, col_border_attr)
 
-        y = board_top + 2
+        # Column header inside top section
+        count_str = str(len(items))
+        left = f"{glyph} {label}"
+        inner = col_w - 4
+        pad = max(1, inner - len(left) - len(count_str))
+        _safe_addstr(stdscr, board_top + 1, x + 2, left, colors[key] | (curses.A_UNDERLINE if col_active else 0))
+        _safe_addstr(stdscr, board_top + 1, x + 2 + len(left) + pad, count_str, colors["dim"])
+        _safe_addstr(stdscr, board_top + 2, x, "├" + "─" * (col_w - 2) + "┤", col_border_attr)
+
+        y = board_top + 3
+        card_w = col_w - 4
+        body_w = card_w - 4
         if not items:
-            _safe_addstr(stdscr, y, x + 1, "(empty)", colors["dim"])
-        else:
-            for ri, task in enumerate(items):
-                if y + 2 >= board_bottom:
-                    _safe_addstr(stdscr, board_bottom - 1, x + 1, f"+{len(items) - ri} more", colors["dim"])
-                    break
-                selected = ci == state.col and ri == state.row
-                card_attr = colors["selected"] if selected else 0
-                id_line = f"{task['id']} p{task['priority']}"
-                if task.get("owner") and task["status"] == "in_progress":
-                    id_line += f" @{task['owner']}"
-                elif task.get("open_blockers"):
-                    id_line += f" wait:{','.join(task['open_blockers'])}"
-                elif task["status"] == "done" and task.get("commit_ref"):
-                    id_line += f" {task['commit_ref']}"
-                title_lines = textwrap.wrap(task["title"], width=max(8, inner_w))[:2] or [""]
-                lines = [id_line, *title_lines]
-                for offset, ln in enumerate(lines):
-                    _safe_addstr(
-                        stdscr,
-                        y + offset,
-                        x + 1,
-                        _clip(ln, inner_w).ljust(inner_w),
-                        card_attr if selected else (colors[key] if offset == 0 else 0),
-                    )
-                hits.append((y, y + len(lines) - 1, x, x + col_w - 1, ci, ri))
-                y += len(lines) + 1
+            _safe_addstr(stdscr, y + 1, x + 2, "no tasks".center(card_w), colors["dim"])
+            continue
 
-        # Draw column separator
-        if ci < n_cols - 1:
-            sep_x = x + col_w - 1
-            for sy in range(board_top, board_bottom):
-                _safe_addstr(stdscr, sy, sep_x, "|", colors["dim"])
+        for ri, task in enumerate(items):
+            title_lines = textwrap.wrap(task["title"], width=max(8, body_w))[:2] or [""]
+            meta = ""
+            if task.get("owner") and task["status"] == "in_progress":
+                meta = f"@{task['owner']}"
+            elif task.get("open_blockers"):
+                meta = "wait: " + ",".join(task["open_blockers"])
+            elif task["status"] == "done" and task.get("commit_ref"):
+                meta = f"#{task['commit_ref']}"
+            card_h = 2 + 1 + len(title_lines) + (1 if meta else 0)
+            if y + card_h > board_bottom - 1:
+                _safe_addstr(stdscr, board_bottom - 2, x + 2, f"+{len(items) - ri} more".center(card_w), colors["dim"])
+                break
 
-    # Mailbox strip
-    mb_y = board_bottom + 1
-    if state.unread and max_y >= 16:
-        _safe_addstr(stdscr, mb_y, 1, f"MAILBOX ({len(state.unread)} unread) - press i to open", colors["blocked"])
+            selected = col_active and ri == state.row
+            edge_attr = colors["selected_border"] if selected else (
+                colors[key] if key in ("done", "blocked", "in_progress") else colors["dim"]
+            )
+            _draw_box(stdscr, y, x + 2, card_h, card_w, edge_attr)
+
+            marker = "▸ " if selected else ""
+            id_text = f"{marker}{task['id']}"
+            prio_text = f"P{task['priority']}"
+            gap = max(1, body_w - len(id_text) - len(prio_text))
+            _safe_addstr(
+                stdscr,
+                y + 1,
+                x + 4,
+                _clip(id_text, body_w - len(prio_text) - 1),
+                colors["selected_border"] if selected else colors["header"],
+            )
+            _safe_addstr(
+                stdscr,
+                y + 1,
+                x + 4 + min(body_w - len(prio_text), len(id_text) + gap),
+                prio_text,
+                colors["alert"] if task["priority"] == 1 else colors["dim"],
+            )
+
+            for offset, ln in enumerate(title_lines):
+                _safe_addstr(
+                    stdscr,
+                    y + 2 + offset,
+                    x + 4,
+                    _clip(ln, body_w),
+                    curses.A_BOLD if selected else 0,
+                )
+            if meta:
+                _safe_addstr(
+                    stdscr,
+                    y + 2 + len(title_lines),
+                    x + 4,
+                    _clip(meta, body_w),
+                    colors["dim"],
+                )
+
+            hits.append((y, y + card_h - 1, x + 2, x + 2 + card_w - 1, ci, ri))
+            y += card_h + 1
+
+    # Rounded mailbox drawer
+    mb_y = board_bottom
+    mb_attr = colors["blocked"] if state.unread else colors["dim"]
+    mb_title = (
+        f"MAILBOX ({len(state.unread)} unread) - [i] open  [m] send"
+        if state.unread
+        else "MAILBOX (empty) - [i] history  [m] send"
+    )
+    _draw_box(stdscr, mb_y, board_x, mb_h, total_board_w, mb_attr, title=mb_title, title_attr=mb_attr)
+    if state.unread and mb_h >= 5:
         for idx, m in enumerate(state.unread[:2]):
             ref = f" ({m['task_id']})" if m.get("task_id") else ""
             _safe_addstr(
                 stdscr,
                 mb_y + 1 + idx,
-                2,
-                f"#{m['id']} [{m['kind']}] {m['sender']}->{m['recipient']}{ref}: {m['body']}",
+                board_x + 2,
+                _clip(f"#{m['id']} [{m['kind']}] {m['sender']}->{m['recipient']}{ref}: {m['body']}", total_board_w - 4),
                 0,
             )
     else:
-        _safe_addstr(stdscr, mb_y, 1, "MAILBOX: no unread messages (press i for history, m to send)", colors["dim"])
+        _safe_addstr(
+            stdscr,
+            mb_y + 1,
+            board_x + 2,
+            "No unread messages." if not state.unread else _clip(state.unread[0]["body"], total_board_w - 4),
+            colors["dim"],
+        )
 
     return hits
 
