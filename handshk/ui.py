@@ -47,7 +47,7 @@ class Palette:
         if status == "in_progress":
             return self._wrap(status, "cyan", "bold")
         if status == "blocked":
-            return self._wrap(status, "yellow")
+            return self._wrap(status, "red")
         return self._wrap(status, "dim")
 
     def priority(self, prio: int) -> str:
@@ -202,7 +202,7 @@ def _style_accent(text: str, style_key: str, pal: Palette) -> str:
     if style_key == "in_progress":
         return pal._wrap(text, "cyan", "bold")
     if style_key == "blocked":
-        return pal._wrap(text, "yellow", "bold")
+        return pal._wrap(text, "red", "bold")
     return pal.bold(text)
 
 
@@ -225,7 +225,7 @@ def _card_box_lines(task: dict[str, Any], style_key: str, inner_w: int, pal: Pal
     elif task["status"] == "done" and task.get("commit_ref"):
         meta = f"#{task['commit_ref']}"
 
-    edge_color = "cyan" if style_key == "in_progress" else ("yellow" if style_key == "blocked" else ("green" if style_key == "done" else "dim"))
+    edge_color = "cyan" if style_key == "in_progress" else ("red" if style_key == "blocked" else ("green" if style_key == "done" else "dim"))
     tl = pal._wrap("╭" + "─" * border_w + "╮", edge_color)
     bl = pal._wrap("╰" + "─" * border_w + "╯", edge_color)
     vl = pal._wrap("│", edge_color)
