@@ -102,6 +102,18 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["task_id", "summary"],
         },
     },
+    {
+        "name": "handshk_search",
+        "description": "Search past tasks, summaries, files, and mailbox messages using FTS5 and return only top matches.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "default": 5},
+            },
+            "required": ["query"],
+        },
+    },
 ]
 
 
@@ -146,6 +158,8 @@ def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
             files=args.get("files"),
             commit_ref=commit_ref,
         )
+    if name == "handshk_search":
+        return store.search(query=args["query"], limit=int(args.get("limit", 5)))
     raise HandshkError(f"Unknown tool: {name}")
 
 
