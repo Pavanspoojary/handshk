@@ -15,6 +15,7 @@ from .mcp_server import serve as serve_mcp
 from .store import HandshkError, Store, VALID_MSG_KINDS, VALID_STATUSES, find_root
 from .ui import (
     Palette,
+    format_board,
     format_log,
     format_message_line,
     format_prime,
@@ -117,6 +118,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"handshk {__version__}")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
     sub = parser.add_subparsers(dest="command")
+
+    p_board = sub.add_parser("board", help="Display visual Kanban board in the terminal")
+    p_board.add_argument("--width", type=int, default=None, help="Override terminal width")
+    p_board.add_argument("--limit", type=int, default=40, help="Max tasks loaded onto board")
+    p_board.add_argument("--json", action="store_true")
 
     p_init = sub.add_parser("init", help="Initialize .handshk/state.db in current repo")
     p_init.add_argument("--json", action="store_true")
@@ -222,8 +228,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
             with Store(root) as store:
-                brief = store.prime(limit=3)
-                print(format_prime(brief, diff="", pal=pal))
+                tasks = store.list_tasks(limit=40)
+                unread = store.inbox(include_read=False, ack=False, limit=5)
+                print(format_board(tasks, unread, store.counts(), pal=pal))
             return 0
 
         if args.command == "init":
@@ -258,6 +265,20 @@ def main(argv: list[str] | None = None) -> int:
             return serve_mcp(root)
 
         with _open_store() as store:
+            if args.command == "board":
+                tasks = store.list_tasks(limit=args.limit)
+                unread = store.inbox(include_read=False, ack=False, limit=5)
+                counts = store.counts()
+                if args.json:
+                    _print_json({"counts": counts, "tasks": tasks, "unread": unread})
+                else:
+                    print(
+                        format_board(
+                            tasks, unread, counts, pal=pal, term_width=args.width
+                        )
+                    )
+                return 0
+
             if args.command == "add":
                 task = store.add_task(
                     args.title,
