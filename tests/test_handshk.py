@@ -13,6 +13,7 @@ from pathlib import Path
 from handshk.cli import _run_setup, main as cli_main
 from handshk.mcp_server import handle_request
 from handshk.store import HandshkError, Store
+from handshk.tui import TuiState, group_tasks
 
 
 class TestHandshkStore(unittest.TestCase):
@@ -294,6 +295,33 @@ class TestHandshkCliAndMcp(unittest.TestCase):
             # Undetected agent home is not created unnecessarily.
             self.assertFalse((fake_home / ".claude").exists())
             self.assertIsNotNone(result["initialized_db"])
+
+    def test_tui_state_navigation_and_grouping(self) -> None:
+        store, _ = Store.init(self.root)
+        try:
+            t1 = store.add_task("Ready task")
+            t2 = store.add_task("Blocked task", blocked_by=[t1["id"]])
+            t3 = store.add_task("Active task")
+            t4 = store.add_task("Done task")
+            store.claim_task(t3["id"], "antigravity")
+            store.close_task(t4["id"], summary="Finished")
+
+            cols = group_tasks(store.list_tasks(limit=20))
+            self.assertEqual([t["id"] for t in cols[0]], [t1["id"]])
+            self.assertEqual([t["id"] for t in cols[1]], [t2["id"]])
+            self.assertEqual([t["id"] for t in cols[2]], [t3["id"]])
+            self.assertEqual([t["id"] for t in cols[3]], [t4["id"]])
+
+            state = TuiState(store=store)
+            self.assertEqual(state.selected_task()["id"], t1["id"])
+            state.move_col(1)
+            self.assertEqual(state.selected_task()["id"], t2["id"])
+            state.move_col(1)
+            self.assertEqual(state.selected_task()["id"], t3["id"])
+            state.move_col(2)  # wraps back to READY
+            self.assertEqual(state.selected_task()["id"], t1["id"])
+        finally:
+            store.close_db()
 
 
 if __name__ == "__main__":
