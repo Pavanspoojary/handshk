@@ -142,10 +142,12 @@ def _init_colors() -> dict[str, int]:
     curses.init_pair(3, curses.COLOR_GREEN, bg)
     curses.init_pair(4, curses.COLOR_RED, bg)
     curses.init_pair(5, curses.COLOR_MAGENTA, bg)
-    curses.init_pair(6, curses.COLOR_WHITE, bg)
+    # 208 = vivid orange (#ff8700), distinct from cyan/red/purple/green/yellow.
+    select_color = 208 if curses.COLORS >= 256 else curses.COLOR_WHITE
+    curses.init_pair(6, select_color, bg)
     pairs["ready"] = curses.color_pair(1) | curses.A_BOLD
     pairs["in_progress"] = curses.color_pair(5) | curses.A_BOLD
-    pairs["selected_border"] = curses.color_pair(2) | curses.A_BOLD
+    pairs["selected_border"] = curses.color_pair(6) | curses.A_BOLD
     pairs["blocked"] = curses.color_pair(4) | curses.A_BOLD
     pairs["mailbox_unread"] = curses.color_pair(2) | curses.A_BOLD
     pairs["done"] = curses.color_pair(3) | curses.A_BOLD
