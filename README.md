@@ -27,11 +27,11 @@ HANDSHK  [██░░░░░░░░] 20%  ready:1  blocked:1  active:1  don
 ```
 
 ### Board Colors
-- **READY (`○`)** — neutral white/dim (unblocked, ready to claim)
+- **READY (`○`)** — cyan/blue (unblocked, ready to claim)
 - **BLOCKED (`◆`)** — red (waiting on open dependencies)
-- **IN PROGRESS (`●`)** — cyan (claimed by an agent)
+- **IN PROGRESS (`●`)** — purple/magenta (claimed by an agent)
 - **DONE (`✓`)** — green (closed with summary)
-- **Selected card (`▸`)** — magenta in `handshk ui`
+- **Selected card (`▸`)** — bright white in `handshk ui`
 - **MAILBOX unread** — yellow
 
 ---
