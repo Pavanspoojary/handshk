@@ -13,6 +13,7 @@ from . import __version__
 from .git_ctx import diff_summary, head_short
 from .mcp_server import serve as serve_mcp
 from .store import HandshkError, Store, VALID_MSG_KINDS, VALID_STATUSES, find_root
+from .tui import run_tui
 from .ui import (
     Palette,
     format_board,
@@ -185,6 +186,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_board.add_argument("--limit", type=int, default=40, help="Max tasks loaded onto board")
     p_board.add_argument("--json", action="store_true")
 
+    sub.add_parser("ui", aliases=["tui"], help="Launch interactive Kanban TUI (mouse + keyboard)")
+
     p_init = sub.add_parser("init", help="Initialize .handshk/state.db in current repo")
     p_init.add_argument("--json", action="store_true")
 
@@ -346,6 +349,11 @@ def main(argv: list[str] | None = None) -> int:
             return serve_mcp(root)
 
         with _open_store() as store:
+            if args.command in ("ui", "tui"):
+                if not sys.stdin.isatty() or not sys.stdout.isatty():
+                    raise HandshkError("Interactive UI requires a TTY terminal. Use: handshk board")
+                return run_tui(store)
+
             if args.command == "board":
                 tasks = store.list_tasks(limit=args.limit)
                 unread = store.inbox(include_read=False, ack=False, limit=5)
