@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-import curses
 import textwrap
 from dataclasses import dataclass, field
 from typing import Any
+
+try:
+    import curses
+except ImportError:  # pragma: no cover - platform dependent (e.g. Windows without windows-curses)
+    curses = None  # type: ignore[assignment]
 
 from .git_ctx import head_short
 from .store import HandshkError, Store
@@ -659,4 +663,9 @@ def _run_curses(stdscr: curses.window, store: Store) -> int:
 
 def run_tui(store: Store) -> int:
     """Launch the interactive curses UI."""
+    if curses is None:
+        raise HandshkError(
+            "Interactive UI requires curses (unavailable in this Python build). "
+            "Use 'handshk board' or install windows-curses on Windows."
+        )
     return curses.wrapper(_run_curses, store)

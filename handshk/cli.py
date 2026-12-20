@@ -13,7 +13,6 @@ from . import __version__
 from .git_ctx import diff_summary, head_short
 from .mcp_server import serve as serve_mcp
 from .store import HandshkError, Store, VALID_MSG_KINDS, VALID_STATUSES, find_root
-from .tui import run_tui
 from .ui import (
     Palette,
     format_board,
@@ -421,6 +420,13 @@ def main(argv: list[str] | None = None) -> int:
             if args.command in ("ui", "tui"):
                 if not sys.stdin.isatty() or not sys.stdout.isatty():
                     raise HandshkError("Interactive UI requires a TTY terminal. Use: handshk board")
+                try:
+                    from .tui import run_tui
+                except ImportError as exc:
+                    raise HandshkError(
+                        "Interactive UI requires curses (unavailable in this Python build). "
+                        "Use 'handshk board' or install windows-curses on Windows."
+                    ) from exc
                 return run_tui(store)
 
             if args.command == "board":

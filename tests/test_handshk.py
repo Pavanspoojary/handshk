@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -808,6 +809,55 @@ class TestHandshkCliAndMcp(unittest.TestCase):
             self.assertEqual(len(store.inbox(recipient="antigravity", limit=200)), 109)
         finally:
             store.close_db()
+
+    def test_cli_and_mcp_work_without_curses(self) -> None:
+        repo = Path(__file__).resolve().parent.parent
+        script = """
+import io, json, sys
+from pathlib import Path
+from unittest import mock
+
+sys.modules["curses"] = None
+sys.path.insert(0, {repo!r})
+
+from handshk.cli import main as cli_main
+from handshk.store import Store, HandshkError
+from handshk import tui
+
+# --help, init, add, ready, board work without curses
+try:
+    cli_main(["--help"])
+except SystemExit as e:
+    assert e.code == 0, e.code
+assert cli_main(["init", "--json"]) == 0
+assert cli_main(["add", "No curses task", "--json"]) == 0
+assert cli_main(["ready", "--json"]) == 0
+assert cli_main(["board", "--width", "80"]) == 0
+
+# ui/tui give clean error without traceback (even when TTY is simulated)
+with mock.patch.object(sys.stdin, "isatty", return_value=True), mock.patch.object(sys.stdout, "isatty", return_value=True):
+    assert cli_main(["ui"]) == 1
+    assert cli_main(["tui"]) == 1
+
+# MCP initializes cleanly without curses
+from handshk.mcp_server import handle_request
+with Store(Path.cwd()) as s:
+    resp = handle_request(s, {{"jsonrpc": "2.0", "id": 1, "method": "ping"}})
+    assert resp == {{"jsonrpc": "2.0", "id": 1, "result": {{}}}}
+print("NO_CURSES_OK")
+""".format(repo=str(repo))
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+        self.assertIn("NO_CURSES_OK", proc.stdout)
+        self.assertIn("requires curses", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
 
 
 if __name__ == "__main__":
