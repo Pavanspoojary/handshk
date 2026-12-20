@@ -285,6 +285,67 @@ class TestHandshkStore(unittest.TestCase):
         b_blocked = ta["id"] in self.store.get_task(tb["id"])["blocked_by"]
         self.assertNotEqual(a_blocked, b_blocked)
 
+    def test_close_guards_blocked_and_repeated_closes(self) -> None:
+        blk = self.store.add_task("Prerequisite")
+        mid = self.store.add_task("Middle", blocked_by=[blk["id"]])
+        leaf = self.store.add_task("Leaf", blocked_by=[mid["id"]])
+
+        # Blocked close fails and leaves state and dependents unchanged.
+        with self.assertRaises(HandshkError):
+            self.store.close_task(mid["id"], summary="Too early", files=["bad.py"], commit_ref="000")
+        mid_after = self.store.get_task(mid["id"])
+        self.assertEqual(mid_after["status"], "open")
+        self.assertEqual(mid_after["summary"], "")
+        self.assertEqual(mid_after["files"], [])
+        self.assertEqual(mid_after["commit_ref"], "")
+        self.assertEqual(self.store.ready_tasks()[0]["id"], blk["id"])
+        self.assertIn(mid["id"], self.store.get_task(leaf["id"])["open_blockers"])
+
+        # Unclaimed unblocked close succeeds and unlocks dependent.
+        done_blk = self.store.close_task(
+            blk["id"], summary="First close", files=["a.py"], commit_ref="aaa111"
+        )
+        self.assertEqual(done_blk["unblocked"], [mid["id"]])
+        self.assertEqual(self.store.ready_tasks()[0]["id"], mid["id"])
+
+        # Repeated close fails and preserves first summary, files, and commit.
+        with self.assertRaises(HandshkError):
+            self.store.close_task(
+                blk["id"], summary="Overwrite attempt", files=["b.py"], commit_ref="bbb222"
+            )
+        kept = self.store.get_task(blk["id"])
+        self.assertEqual(kept["summary"], "First close")
+        self.assertEqual(kept["files"], ["a.py"])
+        self.assertEqual(kept["commit_ref"], "aaa111")
+
+        # Competing closes on unblocked task yield one winner preserving first metadata.
+        barrier = threading.Barrier(2)
+        lock = threading.Lock()
+        outcomes: list[tuple[str, str]] = []
+
+        def race_close(label: str, fpath: str, sha: str) -> None:
+            with Store(self.root) as conn:
+                barrier.wait()
+                try:
+                    conn.close_task(mid["id"], summary=label, files=[fpath], commit_ref=sha)
+                    with lock:
+                        outcomes.append(("ok", label))
+                except HandshkError:
+                    with lock:
+                        outcomes.append(("err", label))
+
+        t1 = threading.Thread(target=race_close, args=("winner-1", "m1.py", "111"))
+        t2 = threading.Thread(target=race_close, args=("winner-2", "m2.py", "222"))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        winners = [x[1] for x in outcomes if x[0] == "ok"]
+        self.assertEqual(len(winners), 1)
+        mid_done = self.store.get_task(mid["id"])
+        self.assertEqual(mid_done["summary"], winners[0])
+        self.assertEqual(self.store.ready_tasks()[0]["id"], leaf["id"])
+
 
 class TestHandshkCliAndMcp(unittest.TestCase):
     def setUp(self) -> None:

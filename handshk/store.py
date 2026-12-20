@@ -615,15 +615,22 @@ class Store:
         clean_files = ",".join(f.strip() for f in (files or []) if f.strip())
         now = _now()
         with self._write_tx():
-            self.get_task(task_id)
-            self._conn.execute(
+            task = self.get_task(task_id)
+            if task["status"] == "done":
+                raise HandshkError(f"Task {task_id} is already done.")
+            if task["open_blockers"]:
+                joined = ", ".join(task["open_blockers"])
+                raise HandshkError(f"Task {task_id} is blocked by: {joined}")
+            cur = self._conn.execute(
                 """
                 UPDATE tasks
                 SET status = 'done', summary = ?, files = ?, commit_ref = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status != 'done'
                 """,
                 (summary, clean_files, commit_ref.strip(), now, task_id),
             )
+            if cur.rowcount != 1:
+                raise HandshkError(f"Task {task_id} is already done.")
             unblocked = [
                 r["id"]
                 for r in self._conn.execute(
@@ -643,9 +650,9 @@ class Store:
                     (task_id,),
                 ).fetchall()
             ]
-        result = self.get_task(task_id)
-        result["unblocked"] = unblocked
-        return result
+            result = self.get_task(task_id)
+            result["unblocked"] = unblocked
+            return result
 
     def send_message(
         self,
