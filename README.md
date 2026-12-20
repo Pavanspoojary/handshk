@@ -12,23 +12,23 @@ Inspired by Beads' dependency-aware ready queue (`init`, `prime`, `ready`, `clai
 
 ## Quickstart
 
-One-command install (links `handshk` and `handshake` into `~/.local/bin`, registers skills for detected agents — Codex, Antigravity/Gemini, Claude, and `~/.agents/skills`, then runs `handshk doctor`):
+Install via **npm** (exposes both `handshk` and `handshake` globally, and automatically registers the agent skill for detected tools — `~/.agents/skills`, Codex, Antigravity/Gemini, and Claude):
 ```bash
-./install.sh
+# Directly from GitHub (needs GitHub access for private repos)
+npm install -g github:Pavanspoojary/handshk
+
+# Or from a local clone
+npm install -g .
+# (or during local dev: npm link)
 ```
 
-To also initialize `.handshk/state.db` in the current repo:
-```bash
-./install.sh --init
-```
+Requires **Node >= 18** and **Python >= 3.10** (zero external npm or pip dependencies). Set `HANDSHK_SKIP_POSTINSTALL=1` to skip automatic skill linking during `npm install`.
 
-Or run setup anytime via the CLI:
+Alternative (no npm required):
 ```bash
+./install.sh          # adds CLI symlinks + skills + runs doctor
+./install.sh --init   # also initializes .handshk/state.db here
 handshk setup [--init]
-```
-
-Optional editable install via pip:
-```bash
 python3 -m pip install -e .
 ```
 
