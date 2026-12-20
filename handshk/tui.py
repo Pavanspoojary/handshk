@@ -43,6 +43,7 @@ class TuiState:
     store: Store
     col: int = 0
     row: int = 0
+    inbox_row: int = 0
     view: str = "board"  # "board" | "detail" | "inbox"
     status_msg: str = "[arrows] move  [a] add  [c] claim  [d] close  [r] release  [b] block  [m] msg  [i] inbox  [Enter] open  [q] quit"
     default_agent: str = "antigravity"
@@ -58,8 +59,8 @@ class TuiState:
     def refresh(self) -> None:
         self.tasks = self.store.list_tasks(limit=100)
         self.columns = group_tasks(self.tasks)
-        self.unread = self.store.inbox(include_read=False, ack=False, limit=20)
-        self.all_messages = self.store.inbox(include_read=True, ack=False, limit=30)
+        self.unread = self.store.inbox(include_read=False, ack=False, limit=20, newest_first=True)
+        self.all_messages = self.store.inbox(include_read=True, ack=False, limit=30, newest_first=True)
         self.counts = self.store.counts()
         self.col = max(0, min(self.col, len(COL_META) - 1))
         self._clamp_row()
@@ -70,17 +71,40 @@ class TuiState:
             self.row = 0
         else:
             self.row = max(0, min(self.row, len(items) - 1))
+        if not self.all_messages:
+            self.inbox_row = 0
+        else:
+            self.inbox_row = max(0, min(self.inbox_row, len(self.all_messages) - 1))
 
     def move_col(self, delta: int) -> None:
         self.col = (self.col + delta) % len(COL_META)
         self._clamp_row()
 
     def move_row(self, delta: int) -> None:
+        if self.view == "inbox":
+            if not self.all_messages:
+                self.inbox_row = 0
+                return
+            self.inbox_row = max(0, min(self.inbox_row + delta, len(self.all_messages) - 1))
+            return
         items = self.columns[self.col]
         if not items:
             self.row = 0
             return
         self.row = max(0, min(self.row + delta, len(items) - 1))
+
+    def selected_message(self) -> dict[str, Any] | None:
+        if not self.all_messages or self.inbox_row >= len(self.all_messages):
+            return None
+        return self.all_messages[self.inbox_row]
+
+    def ack_selected_message(self) -> list[dict[str, Any]]:
+        msg = self.selected_message()
+        if not msg:
+            return []
+        acked = self.store.ack_messages([msg["id"]], recipient=msg["recipient"])
+        self.refresh()
+        return acked
 
     def selected_task(self) -> dict[str, Any] | None:
         items = self.columns[self.col]
@@ -435,24 +459,28 @@ def _draw_inbox(stdscr: curses.window, state: TuiState, colors: dict[str, int]) 
         stdscr,
         0,
         0,
-        f" MAILBOX  unread:{state.counts.get('unread', 0)}  total:{len(state.all_messages)}  (a ack all | m send | Esc/q back) ",
+        f" MAILBOX  unread:{state.counts.get('unread', 0)}  shown:{len(state.all_messages)}  (j/k select | a ack selected | m send | Esc/q back) ",
         colors["header"],
     )
     if not state.all_messages:
         _safe_addstr(stdscr, 2, 2, "Mailbox is empty.", colors["dim"])
         return
     y = 2
-    for m in reversed(state.all_messages):
+    for idx, m in enumerate(state.all_messages):
         if y >= max_y - 2:
             break
+        selected = idx == state.inbox_row
+        prefix = "> " if selected else "  "
         ref = f" ({m['task_id']})" if m.get("task_id") else ""
         tag = "[read]" if m.get("read_at") else "[new]"
         attr = colors["dim"] if m.get("read_at") else colors.get("mailbox_unread", colors["header"])
+        if selected:
+            attr |= curses.A_REVERSE
         _safe_addstr(
             stdscr,
             y,
-            2,
-            f"#{m['id']} {tag} [{m['kind']}] {m['sender']}->{m['recipient']}{ref}: {m['body']}",
+            1,
+            f"{prefix}#{m['id']} {tag} [{m['kind']}] {m['sender']}->{m['recipient']}{ref}: {m['body']}",
             attr,
         )
         y += 1
@@ -461,9 +489,15 @@ def _draw_inbox(stdscr: curses.window, state: TuiState, colors: dict[str, int]) 
 def _handle_action(stdscr: curses.window, state: TuiState, key: str) -> None:
     task = state.selected_task()
     if key == "a" and state.view == "inbox":
-        acked = state.store.inbox(include_read=False, ack=True, limit=100)
-        state.refresh()
-        state.set_flash(f"Marked {len(acked)} message(s) read.")
+        msg = state.selected_message()
+        if not msg:
+            state.set_flash("No message selected.")
+            return
+        acked = state.ack_selected_message()
+        if acked:
+            state.set_flash(f"Marked #{msg['id']} read for {msg['recipient']}.")
+        else:
+            state.set_flash(f"#{msg['id']} already read.")
         return
 
     if key == "a":
@@ -605,9 +639,9 @@ def _run_curses(stdscr: curses.window, store: Store) -> int:
                 state.move_col(1)
             elif ch in (curses.KEY_LEFT, ord("h")) and state.view == "board":
                 state.move_col(-1)
-            elif ch in (curses.KEY_DOWN, ord("j")) and state.view == "board":
+            elif ch in (curses.KEY_DOWN, ord("j")) and state.view in ("board", "inbox"):
                 state.move_row(1)
-            elif ch in (curses.KEY_UP, ord("k")) and state.view == "board":
+            elif ch in (curses.KEY_UP, ord("k")) and state.view in ("board", "inbox"):
                 state.move_row(-1)
             elif ch in (ord("\n"), ord("\r"), curses.KEY_ENTER) and state.view == "board":
                 if state.selected_task():

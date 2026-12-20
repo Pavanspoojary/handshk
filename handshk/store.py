@@ -709,46 +709,105 @@ class Store:
             task_id=orig["task_id"],
         )
 
+    def ack_messages(
+        self,
+        msg_ids: list[int],
+        recipient: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Acknowledge only the explicitly provided unread message IDs."""
+        clean_ids = list(dict.fromkeys(int(mid) for mid in msg_ids))
+        if not clean_ids:
+            return []
+        clean_recipient = recipient.strip() if recipient else None
+        placeholders = ",".join("?" for _ in clean_ids)
+        where = f"id IN ({placeholders}) AND read_at IS NULL"
+        params: list[Any] = [*clean_ids]
+        if clean_recipient:
+            where += " AND recipient = ?"
+            params.append(clean_recipient)
+        now = _now()
+        with self._write_tx():
+            rows = self._conn.execute(
+                f"SELECT * FROM messages WHERE {where} ORDER BY id ASC",
+                params,
+            ).fetchall()
+            if not rows:
+                return []
+            target_ids = [r["id"] for r in rows]
+            t_ph = ",".join("?" for _ in target_ids)
+            upd_sql = f"UPDATE messages SET read_at = ? WHERE id IN ({t_ph}) AND read_at IS NULL"
+            upd_params: list[Any] = [now, *target_ids]
+            if clean_recipient:
+                upd_sql += " AND recipient = ?"
+                upd_params.append(clean_recipient)
+            self._conn.execute(upd_sql, upd_params)
+            msgs = [dict(r) for r in rows]
+            for m in msgs:
+                m["read_at"] = now
+            return msgs
+
     def inbox(
         self,
         recipient: str | None = None,
         include_read: bool = False,
         ack: bool = False,
         limit: int = 10,
+        message_ids: list[int] | None = None,
+        newest_first: bool = False,
     ) -> list[dict[str, Any]]:
+        clean_recipient = recipient.strip() if recipient else None
+        clean_ids: list[int] | None = None
+        if message_ids is not None:
+            clean_ids = list(dict.fromkeys(int(mid) for mid in message_ids))
+            if not clean_ids:
+                return []
+        if ack and not clean_recipient and clean_ids is None:
+            raise HandshkError(
+                "Acknowledging messages requires recipient (--for <agent>) or explicit message_ids (--ids)."
+            )
+
         clauses: list[str] = []
         params: list[Any] = []
-        if recipient:
+        if clean_recipient:
             clauses.append("recipient = ?")
-            params.append(recipient.strip())
+            params.append(clean_recipient)
+        if clean_ids is not None:
+            id_ph = ",".join("?" for _ in clean_ids)
+            clauses.append(f"id IN ({id_ph})")
+            params.extend(clean_ids)
         if not include_read:
             clauses.append("read_at IS NULL")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "DESC" if newest_first else "ASC"
         params.append(max(1, limit))
-        rows = self._conn.execute(
-            f"""
-            SELECT * FROM messages
-            {where}
-            ORDER BY id ASC
-            LIMIT ?
-            """,
-            params,
-        ).fetchall()
-        msgs = [dict(r) for r in rows]
-        if ack and msgs:
-            now = _now()
+        select_sql = f"SELECT * FROM messages {where} ORDER BY id {order} LIMIT ?"
+
+        if not ack:
+            rows = self._conn.execute(select_sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+        with self._write_tx():
+            rows = self._conn.execute(select_sql, params).fetchall()
+            msgs = [dict(r) for r in rows]
             ids = [m["id"] for m in msgs if m["read_at"] is None]
             if ids:
+                now = _now()
                 placeholders = ",".join("?" for _ in ids)
-                with self._write_tx():
-                    self._conn.execute(
-                        f"UPDATE messages SET read_at = ? WHERE id IN ({placeholders})",
-                        [now, *ids],
-                    )
+                upd_sql = f"UPDATE messages SET read_at = ? WHERE id IN ({placeholders}) AND read_at IS NULL"
+                upd_params: list[Any] = [now, *ids]
+                if clean_recipient:
+                    upd_sql += " AND recipient = ?"
+                    upd_params.append(clean_recipient)
+                self._conn.execute(upd_sql, upd_params)
+                updated_rows = self._conn.execute(
+                    f"SELECT id, read_at FROM messages WHERE id IN ({placeholders})",
+                    ids,
+                ).fetchall()
+                read_map = {r["id"]: r["read_at"] for r in updated_rows}
                 for m in msgs:
-                    if m["id"] in ids:
-                        m["read_at"] = now
-        return msgs
+                    if m["id"] in read_map:
+                        m["read_at"] = read_map[m["id"]]
+            return msgs
 
     def counts(self) -> dict[str, int]:
         def scalar(sql: str) -> int:

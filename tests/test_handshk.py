@@ -546,6 +546,90 @@ class TestHandshkCliAndMcp(unittest.TestCase):
         finally:
             store.close_db()
 
+    def test_scoped_ack_across_tui_cli_and_mcp(self) -> None:
+        store, _ = Store.init(self.root)
+        try:
+            # Two agents with >100 unread messages each.
+            a_ids = [
+                store.send_message("codex", "antigravity", f"msg-a-{i}")["id"]
+                for i in range(110)
+            ]
+            b_ids = [
+                store.send_message("antigravity", "codex", f"msg-b-{i}")["id"]
+                for i in range(110)
+            ]
+
+            # Unscoped ack is rejected across store, CLI, and MCP.
+            with self.assertRaises(HandshkError):
+                store.inbox(ack=True, limit=10)
+            self.assertEqual(self._run_cli("inbox", "--ack")[0], 1)
+            mcp_err = handle_request(
+                store,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {"name": "handshk_inbox", "arguments": {"ack": True}},
+                },
+            )
+            self.assertTrue(mcp_err["result"]["isError"])
+
+            # TUI shows newest messages and acks only the single selected message.
+            state = TuiState(store=store)
+            state.view = "inbox"
+            self.assertEqual(state.selected_message()["id"], b_ids[-1])
+            state.move_row(1)
+            target = state.selected_message()
+            self.assertEqual(target["id"], b_ids[-2])
+            acked_tui = state.ack_selected_message()
+            self.assertEqual([m["id"] for m in acked_tui], [b_ids[-2]])
+            # Unseen pages and other recipient stay unread.
+            self.assertEqual(store.counts()["unread"], 219)
+            self.assertEqual(len(store.inbox(recipient="antigravity", limit=200)), 110)
+
+            # CLI peek leaves unread; scoped CLI --for + --ids acks only requested ID.
+            code, _ = self._run_cli("inbox", "--for", "antigravity", "--limit", "5")
+            self.assertEqual(code, 0)
+            self.assertEqual(len(store.inbox(recipient="antigravity", limit=200)), 110)
+            code, out = self._run_cli(
+                "inbox",
+                "--for",
+                "antigravity",
+                "--ids",
+                f"{a_ids[0]},{b_ids[0]}",
+                "--ack",
+                "--json",
+            )
+            self.assertEqual(code, 0)
+            cli_acked = json.loads(out)
+            self.assertEqual([m["id"] for m in cli_acked], [a_ids[0]])
+            self.assertEqual(store.counts()["unread"], 218)
+
+            # MCP scoped ack acknowledges only returned page for codex; new arrival stays unread.
+            late_id = store.send_message("antigravity", "codex", "late-arrival")["id"]
+            mcp_ok = handle_request(
+                store,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "handshk_inbox",
+                        "arguments": {"recipient": "codex", "ack": True, "limit": 3},
+                    },
+                },
+            )
+            self.assertFalse(mcp_ok["result"]["isError"])
+            mcp_msgs = json.loads(mcp_ok["result"]["content"][0]["text"])
+            self.assertEqual([m["id"] for m in mcp_msgs], b_ids[:3])
+            # New arrival and unseen pages stay unread; antigravity untouched.
+            codex_unread_ids = {m["id"] for m in store.inbox(recipient="codex", limit=200)}
+            self.assertIn(late_id, codex_unread_ids)
+            self.assertIn(b_ids[3], codex_unread_ids)
+            self.assertEqual(len(store.inbox(recipient="antigravity", limit=200)), 109)
+        finally:
+            store.close_db()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -295,8 +295,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_inbox = sub.add_parser("inbox", help="Read messages (non-destructive unless --ack)")
     p_inbox.add_argument("--for", dest="recipient", default=None)
+    p_inbox.add_argument("--ids", dest="message_ids", default="", help="Comma-separated message IDs to scope read/ack")
     p_inbox.add_argument("--all", dest="include_read", action="store_true")
-    p_inbox.add_argument("--ack", action="store_true", help="Mark returned messages read")
+    p_inbox.add_argument("--ack", action="store_true", help="Mark returned messages read (requires --for or --ids)")
     p_inbox.add_argument("--limit", type=int, default=10)
     p_inbox.add_argument("--json", action="store_true")
 
@@ -568,11 +569,19 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if args.command == "inbox":
+                raw_ids = _split_csv(args.message_ids)
+                msg_ids: list[int] | None = None
+                if raw_ids:
+                    try:
+                        msg_ids = [int(item) for item in raw_ids]
+                    except ValueError as exc:
+                        raise HandshkError(f"Invalid message ID in --ids: {exc}") from exc
                 msgs = store.inbox(
                     recipient=args.recipient,
                     include_read=args.include_read,
                     ack=args.ack,
                     limit=args.limit,
+                    message_ids=msg_ids,
                 )
                 if args.json:
                     _print_json(msgs)

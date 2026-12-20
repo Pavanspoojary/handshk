@@ -77,11 +77,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "handshk_inbox",
-        "description": "Read mailbox messages (non-destructive unless ack=true).",
+        "description": "Read mailbox messages (non-destructive unless ack=true; ack requires recipient or message_ids).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "recipient": {"type": "string"},
+                "message_ids": {"type": "array", "items": {"type": "integer"}},
                 "include_read": {"type": "boolean", "default": False},
                 "ack": {"type": "boolean", "default": False},
                 "limit": {"type": "integer", "default": 10},
@@ -149,6 +150,7 @@ def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
             include_read=bool(args.get("include_read", False)),
             ack=bool(args.get("ack", False)),
             limit=int(args.get("limit", 10)),
+            message_ids=args.get("message_ids"),
         )
     if name == "handshk_close":
         commit_ref = args.get("commit_ref") or head_short(store.root)
