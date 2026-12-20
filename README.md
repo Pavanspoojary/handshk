@@ -134,7 +134,7 @@ Zero-dependency `curses` interface with full keyboard and mouse support. Updates
 |---|---|
 | `Arrows` / `h j k l` / Mouse click | Move across columns and cards |
 | `Enter` / Double-click | Open task detail + message thread |
-| `a` | Add a new task inline (inside Inbox: mark all read) |
+| `a` | Add a new task inline (inside Inbox: mark selected message read) |
 | `c` | Claim selected task |
 | `r` | Release claimed task back to `READY` |
 | `d` / `x` | Close selected task with summary (auto-unblocks dependents) |
@@ -162,29 +162,25 @@ Every command supports `--json`. Colors auto-enable on interactive TTYs and turn
 | `handshk ready [--limit]` | List only unblocked `open` tasks |
 | `handshk list [--status] [--limit]` | List tasks (`open`, `in_progress`, `blocked`, `done`) |
 | `handshk log [--limit]` | Show recent closed task summaries |
-| `handshk search "<query>" [--limit]` | Search tasks, specs, summaries, files, and messages via FTS5 |
-| `handshk archive [--days 30] [--dry-run]` | Export old closed tasks/read mail to `.handshk/archive.jsonl` and `VACUUM` |
+| `handshk search "<query>" [--limit]` | Search tasks, specs, summaries, files, and messages (FTS5 with escaped LIKE fallback) |
+| `handshk archive [--days 30] [--dry-run]` | Atomically export old closed tasks (without unread mail) and read mail to `.handshk/archive.jsonl`, then `VACUUM` |
 | `handshk claim <id> --as <agent>` | Atomically claim an unblocked task |
 | `handshk release <id>` | Release a claimed task back to `open` |
-| `handshk close <id> --summary "..." [--files] [--commit]` | Close task, save compact summary, unblock dependents |
+| `handshk close <id> --summary "..." [--files] [--commit]` | Close unblocked task once, preserve first summary, unblock dependents |
 | `handshk send "<body>" --from <a> --to <b> [--task] [--kind]` | Send a short message (`handoff`, `question`, `review`, `note`) |
 | `handshk reply <msg_id> "<body>" --from <a> [--kind]` | Reply to a message (routes back to sender and task) |
-| `handshk inbox [--for <a>] [--all] [--ack]` | Read messages (non-destructive peek by default) |
-| `handshk prime [--for <a>] [--limit] [--diff]` | Ultra-compact context briefing for a new agent chat |
+| `handshk inbox [--for <a>] [--ids <id,...>] [--all] [--ack]` | Read messages (non-destructive peek by default; `--ack` requires `--for` or `--ids`) |
+| `handshk prime [--for <a>] [--limit] [--diff]` | Ultra-compact context briefing for a new agent chat (includes staged, unstaged, and untracked changes) |
 | `handshk status` | One-line counts |
-| `handshk setup [--init]` | Link CLI aliases and register agent skills |
-| `handshk doctor` | Check CLI on `PATH`, git HEAD, DB integrity, and skill symlinks |
+| `handshk setup [--init]` | Link CLI aliases and register agent skills (skips and reports unrelated conflicts) |
+| `handshk doctor` | Check CLI on `PATH`, git HEAD, DB integrity, active search backend, and skill symlinks |
 | `handshk mcp [--root <dir>]` | Run zero-dependency stdio MCP server |
 
 ---
 
 ## Agent Skill (`SKILL.md`)
 
-`npm install -g` (or `./install.sh` / `handshk setup`) installs [skills/handshk/SKILL.md](skills/handshk/SKILL.md) automatically into:
-- `~/.agents/skills/handshk`
-- `~/.codex/skills/handshk`
-- `~/.gemini/config/skills/handshk`
-- `~/.claude/skills/handshk`
+`npm install -g` (or `./install.sh` / `handshk setup`) installs [skills/handshk/SKILL.md](skills/handshk/SKILL.md) automatically into `~/.agents/skills/handshk` plus every detected coding agent home listed in Quickstart. Existing files, directories, and unrelated symlinks are preserved and reported as conflicts rather than overwritten.
 
 Once installed, talk naturally in any agent session:
 - *"Initialize handshk and break this feature into tasks."*
@@ -218,7 +214,7 @@ Expose `handshk_prime`, `handshk_ready`, `handshk_add`, `handshk_claim`, `handsh
 ```text
 handshk/
   store.py       # SQLite (WAL) task graph, cycle checks, atomic claims, mailbox
-  git_ctx.py     # Bounded git diff --stat and short HEAD helper
+  git_ctx.py     # Bounded staged, unstaged, and untracked git diff summary helper
   ui.py          # TTY-aware static Kanban board, progress bar, detail/log formatters
   tui.py         # Zero-dependency curses interactive Kanban UI (mouse + keyboard)
   cli.py         # Argument parser, subcommands, doctor, setup
@@ -227,6 +223,21 @@ bin/handshk.js   # Cross-platform Node launcher for npm packaging
 scripts/postinstall.js  # Automatic skill symlinking on npm install
 skills/handshk/SKILL.md # Agent skill definition
 ```
+
+---
+
+## Compatibility, Migration & Rollback
+
+No SQLite schema migration is required; existing `.handshk/state.db` files remain compatible.
+
+Intentional safety changes:
+- **`inbox --ack` / `handshk_inbox(ack=true)`** now requires `recipient` (`--for <agent>`) or explicit `message_ids` (`--ids`). Unscoped acknowledgment fails with an error instead of marking other agents' mail read. Inside `handshk ui`, press `a` in Mailbox view to acknowledge only the selected message (`j`/`k` or arrow keys to move).
+- **`close`** now rejects tasks with open blockers or tasks already marked `done`, preserving the first completion summary, files, and commit SHA.
+- **`archive`** writes `.handshk/archive.jsonl` atomically (temp file + `fsync` + replace) with `(type, id)` deduplication on retry, and retains closed tasks that still have unread mail so `task_id` context is preserved.
+- **Installers (`setup`, `postinstall.js`, `install.sh`)** only replace symlinks pointing to the managed HANDSHK target; existing files, directories, and unrelated symlinks are left untouched and reported as conflicts.
+- **`curses`** loads lazily only for `ui`/`tui`, so headless CLI commands and MCP work on Python builds without `curses`.
+
+Rollback: restore the previous package or commit (`git checkout 48d983d` or `npm install -g handshk@0.1.2`); no database downgrade is needed.
 
 ---
 
