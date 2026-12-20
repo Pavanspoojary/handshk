@@ -10,7 +10,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from handshk.cli import main as cli_main
+from handshk.cli import _run_setup, main as cli_main
 from handshk.mcp_server import handle_request
 from handshk.store import HandshkError, Store
 
@@ -278,6 +278,22 @@ class TestHandshkCliAndMcp(unittest.TestCase):
             self.assertTrue(err_resp["result"]["isError"])
         finally:
             store.close_db()
+
+    def test_setup_links_bins_and_detected_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as fake_home_raw:
+            fake_home = Path(fake_home_raw)
+            (fake_home / ".codex").mkdir()
+            (fake_home / ".gemini" / "config").mkdir(parents=True)
+
+            result = _run_setup(home=fake_home, init_cwd=True)
+            self.assertTrue((fake_home / ".local" / "bin" / "handshk").is_symlink())
+            self.assertTrue((fake_home / ".local" / "bin" / "handshake").is_symlink())
+            self.assertTrue((fake_home / ".agents" / "skills" / "handshk" / "SKILL.md").is_file())
+            self.assertTrue((fake_home / ".codex" / "skills" / "handshk" / "SKILL.md").is_file())
+            self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "handshk" / "SKILL.md").is_file())
+            # Undetected agent home is not created unnecessarily.
+            self.assertFalse((fake_home / ".claude").exists())
+            self.assertIsNotNone(result["initialized_db"])
 
 
 if __name__ == "__main__":
