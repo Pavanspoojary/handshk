@@ -24,9 +24,35 @@ link_skill() {
 link_skill "$HOME/.agents/skills"
 
 # Install for each detected coding agent home.
-[[ -d "$HOME/.codex" ]] && link_skill "$HOME/.codex/skills"
-[[ -d "$HOME/.gemini/config" ]] && link_skill "$HOME/.gemini/config/skills"
-[[ -d "$HOME/.claude" ]] && link_skill "$HOME/.claude/skills"
+for agent_dir in \
+  ".claude" \
+  ".codex" \
+  ".gemini" \
+  ".gemini/config" \
+  ".gemini/antigravity" \
+  ".cursor" \
+  ".config/opencode" \
+  ".copilot" \
+  ".codeium/windsurf" \
+  ".windsurf" \
+  ".cline" \
+  ".roo" \
+  ".kiro" \
+  ".trae" \
+  ".qwen" \
+  ".continue" \
+  ".codebuddy" \
+  ".commandcode" \
+  ".zencoder" \
+  ".aider-desk" \
+  ".config/goose" \
+  ".augment" \
+  ".junie" \
+  ".factory" \
+  ".config/amp" \
+  ".kilocode"; do
+  [[ -d "$HOME/$agent_dir" ]] && link_skill "$HOME/$agent_dir/skills"
+done
 
 # Optional --init initializes .handshk/state.db in the caller's working directory.
 if [[ "${1:-}" == "--init" ]]; then
