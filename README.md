@@ -31,7 +31,7 @@ HANDSHK  [██░░░░░░░░] 20%  ready:1  blocked:1  active:1  don
 - **BLOCKED (`◆`)** — red (waiting on open dependencies)
 - **IN PROGRESS (`●`)** — purple/magenta (claimed by an agent)
 - **DONE (`✓`)** — green (closed with summary)
-- **Selected card (`▸`)** — bright white in `handshk ui`
+- **Selected card (`▸`)** — bright yellow border + highlighted ID pill in `handshk ui`
 - **MAILBOX unread** — yellow
 
 ---
