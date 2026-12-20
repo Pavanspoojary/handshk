@@ -6,6 +6,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -190,6 +191,99 @@ class TestHandshkStore(unittest.TestCase):
         self.assertEqual(lines[1]["data"]["id"], m_old["id"])
         # FTS index stays in sync after archival delete.
         self.assertEqual(self.store.search("Old finished")["tasks"], [])
+
+    def test_atomic_claims_ids_and_blocker_cycles(self) -> None:
+        t1 = self.store.add_task("Claim race target")
+        blocker = self.store.add_task("Blocker")
+        blocked = self.store.add_task("Blocked target", blocked_by=[blocker["id"]])
+        ta = self.store.add_task("Node A")
+        tb = self.store.add_task("Node B")
+
+        # Blocked claim fails.
+        with self.assertRaises(HandshkError):
+            self.store.claim_task(blocked["id"], "a1")
+
+        # Competing claims via independent connections yield one winner.
+        start = threading.Barrier(2)
+        claim_results: list[tuple[str, str]] = []
+        lock = threading.Lock()
+
+        def try_claim(agent: str) -> None:
+            with Store(self.root) as conn:
+                start.wait()
+                try:
+                    owner = conn.claim_task(t1["id"], agent)["owner"]
+                    with lock:
+                        claim_results.append(("ok", owner))
+                except HandshkError as exc:
+                    with lock:
+                        claim_results.append(("err", str(exc)))
+
+        th1 = threading.Thread(target=try_claim, args=("a1",))
+        th2 = threading.Thread(target=try_claim, args=("a2",))
+        th1.start()
+        th2.start()
+        th1.join()
+        th2.join()
+
+        winners = [r[1] for r in claim_results if r[0] == "ok"]
+        errors = [r[1] for r in claim_results if r[0] == "err"]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(self.store.get_task(t1["id"])["owner"], winners[0])
+        # Same-owner retry succeeds.
+        self.assertEqual(self.store.claim_task(t1["id"], winners[0])["owner"], winners[0])
+
+        # Concurrent adds allocate unique IDs with zero collisions.
+        add_start = threading.Barrier(8)
+        created_ids: list[str] = []
+        add_errors: list[Exception] = []
+
+        def do_add(idx: int) -> None:
+            with Store(self.root) as conn:
+                add_start.wait()
+                try:
+                    tid = conn.add_task(f"Concurrent {idx}")["id"]
+                    with lock:
+                        created_ids.append(tid)
+                except Exception as exc:
+                    with lock:
+                        add_errors.append(exc)
+
+        adders = [threading.Thread(target=do_add, args=(i,)) for i in range(8)]
+        for th in adders:
+            th.start()
+        for th in adders:
+            th.join()
+        self.assertEqual(add_errors, [])
+        self.assertEqual(len(created_ids), 8)
+        self.assertEqual(len(set(created_ids)), 8)
+
+        # Opposing dependency inserts cannot create a cycle.
+        cycle_start = threading.Barrier(2)
+        cycle_outcomes: list[str] = []
+
+        def link_edge(src: str, blk: str) -> None:
+            with Store(self.root) as conn:
+                cycle_start.wait()
+                try:
+                    conn.add_blocker(src, blk)
+                    with lock:
+                        cycle_outcomes.append("ok")
+                except HandshkError:
+                    with lock:
+                        cycle_outcomes.append("cycle")
+
+        ct1 = threading.Thread(target=link_edge, args=(ta["id"], tb["id"]))
+        ct2 = threading.Thread(target=link_edge, args=(tb["id"], ta["id"]))
+        ct1.start()
+        ct2.start()
+        ct1.join()
+        ct2.join()
+        self.assertEqual(sorted(cycle_outcomes), ["cycle", "ok"])
+        a_blocked = tb["id"] in self.store.get_task(ta["id"])["blocked_by"]
+        b_blocked = ta["id"] in self.store.get_task(tb["id"])["blocked_by"]
+        self.assertNotEqual(a_blocked, b_blocked)
 
 
 class TestHandshkCliAndMcp(unittest.TestCase):

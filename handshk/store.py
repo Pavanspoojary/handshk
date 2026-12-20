@@ -6,8 +6,9 @@ import datetime as dt
 import json
 import re
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 DB_DIR = ".handshk"
 DB_NAME = "state.db"
@@ -149,11 +150,25 @@ class Store:
         self.path = db_path(self.root)
         if not self.path.is_file():
             raise HandshkError(f"Not initialized in {self.root}. Run: handshk init")
-        self._conn = sqlite3.connect(self.path, timeout=10.0)
+        self._conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 10000")
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._ensure_indexes_and_fts()
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
 
     def _ensure_indexes_and_fts(self) -> None:
         self._conn.execute(
@@ -167,13 +182,12 @@ class Store:
             self._conn.executescript(FTS_SCHEMA)
             self._fts_enabled = True
         except sqlite3.OperationalError:
-            self._conn.commit()
             return
         # Backfill existing rows once if FTS index is out of sync (e.g. upgraded DB).
         t_count = self._conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
         ft_count = self._conn.execute("SELECT COUNT(*) FROM tasks_fts").fetchone()[0]
         if t_count != ft_count:
-            with self._conn:
+            with self._write_tx():
                 self._conn.execute("DELETE FROM tasks_fts")
                 self._conn.execute(
                     "INSERT INTO tasks_fts (id, title, spec, summary, files) "
@@ -182,13 +196,12 @@ class Store:
         m_count = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         fm_count = self._conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0]
         if m_count != fm_count:
-            with self._conn:
+            with self._write_tx():
                 self._conn.execute("DELETE FROM messages_fts")
                 self._conn.execute(
                     "INSERT INTO messages_fts (msg_id, task_id, sender, recipient, kind, body) "
                     "SELECT id, COALESCE(task_id, ''), sender, recipient, kind, body FROM messages"
                 )
-        self._conn.commit()
 
     @classmethod
     def init(cls, root: Path | None = None) -> tuple["Store", bool]:
@@ -197,15 +210,15 @@ class Store:
         path = db_path(target)
         created = not path.is_file()
         path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(path, timeout=10.0)
+        conn = sqlite3.connect(path, timeout=10.0, isolation_level=None)
         try:
+            conn.execute("PRAGMA busy_timeout = 10000")
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
             conn.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('next_id', '1')"
             )
-            conn.commit()
         finally:
             conn.close()
         return cls(target), created
@@ -299,7 +312,7 @@ class Store:
     def add_blocker(self, task_id: str, blocker_id: str) -> dict[str, Any]:
         """Link blocker_id as a prerequisite of task_id with cycle detection."""
         blocker_id = blocker_id.strip()
-        with self._conn:
+        with self._write_tx():
             self.get_task(task_id)
             self.get_task(blocker_id)
             if task_id == blocker_id or self._has_path(blocker_id, task_id):
@@ -308,11 +321,11 @@ class Store:
                 "INSERT OR IGNORE INTO deps (task_id, blocker_id) VALUES (?, ?)",
                 (task_id, blocker_id),
             )
-        return self.get_task(task_id)
+            return self.get_task(task_id)
 
     def release_task(self, task_id: str) -> dict[str, Any]:
         """Release a claimed task back to open state."""
-        with self._conn:
+        with self._write_tx():
             task = self.get_task(task_id)
             if task["status"] == "done":
                 raise HandshkError(f"Task {task_id} is already done.")
@@ -320,7 +333,7 @@ class Store:
                 "UPDATE tasks SET status = 'open', owner = NULL, updated_at = ? WHERE id = ?",
                 (_now(), task_id),
             )
-        return self.get_task(task_id)
+            return self.get_task(task_id)
 
     def recent_done(self, limit: int = 10) -> list[dict[str, Any]]:
         """Return recently closed tasks (compressed memory ledger)."""
@@ -430,7 +443,7 @@ class Store:
                     fh.write(json.dumps({"type": "task", "data": t}) + "\n")
                 for m in old_msgs:
                     fh.write(json.dumps({"type": "message", "data": m}) + "\n")
-            with self._conn:
+            with self._write_tx():
                 if old_msgs:
                     m_ids = [m["id"] for m in old_msgs]
                     ph = ",".join("?" for _ in m_ids)
@@ -486,7 +499,7 @@ class Store:
 
         blockers = [b.strip() for b in (blocked_by or []) if b.strip()]
         now = _now()
-        with self._conn:
+        with self._write_tx():
             for b in blockers:
                 exists = self._conn.execute(
                     "SELECT 1 FROM tasks WHERE id = ?", (b,)
@@ -508,7 +521,7 @@ class Store:
                     "INSERT INTO deps (task_id, blocker_id) VALUES (?, ?)",
                     (task_id, b),
                 )
-        return self.get_task(task_id)
+            return self.get_task(task_id)
 
     def ready_tasks(self, limit: int = 10) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -563,7 +576,7 @@ class Store:
         agent = agent.strip()
         if not agent:
             raise HandshkError("Agent name cannot be empty.")
-        with self._conn:
+        with self._write_tx():
             task = self.get_task(task_id)
             if task["status"] == "done":
                 raise HandshkError(f"Task {task_id} is already done.")
@@ -575,15 +588,19 @@ class Store:
                 joined = ", ".join(task["open_blockers"])
                 raise HandshkError(f"Task {task_id} is blocked by: {joined}")
             now = _now()
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 UPDATE tasks
                 SET status = 'in_progress', owner = ?, updated_at = ?
                 WHERE id = ?
+                  AND status IN ('open', 'in_progress')
+                  AND (owner IS NULL OR owner = ?)
                 """,
-                (agent, now, task_id),
+                (agent, now, task_id, agent),
             )
-        return self.get_task(task_id)
+            if cur.rowcount != 1:
+                raise HandshkError(f"Task {task_id} could not be claimed by {agent}.")
+            return self.get_task(task_id)
 
     def close_task(
         self,
@@ -597,7 +614,7 @@ class Store:
             raise HandshkError("Closing summary is required to preserve compact memory.")
         clean_files = ",".join(f.strip() for f in (files or []) if f.strip())
         now = _now()
-        with self._conn:
+        with self._write_tx():
             self.get_task(task_id)
             self._conn.execute(
                 """
@@ -648,7 +665,7 @@ class Store:
         if kind not in VALID_MSG_KINDS:
             raise HandshkError(f"Invalid kind: {kind}. Use one of {VALID_MSG_KINDS}.")
         now = _now()
-        with self._conn:
+        with self._write_tx():
             if task_id:
                 self.get_task(task_id)
             cur = self._conn.execute(
@@ -659,10 +676,10 @@ class Store:
                 (task_id, sender, recipient, kind, body, now),
             )
             msg_id = cur.lastrowid
-        row = self._conn.execute(
-            "SELECT * FROM messages WHERE id = ?", (msg_id,)
-        ).fetchone()
-        return dict(row)
+            row = self._conn.execute(
+                "SELECT * FROM messages WHERE id = ?", (msg_id,)
+            ).fetchone()
+            return dict(row)
 
     def reply_message(
         self,
@@ -716,7 +733,7 @@ class Store:
             ids = [m["id"] for m in msgs if m["read_at"] is None]
             if ids:
                 placeholders = ",".join("?" for _ in ids)
-                with self._conn:
+                with self._write_tx():
                     self._conn.execute(
                         f"UPDATE messages SET read_at = ? WHERE id IN ({placeholders})",
                         [now, *ids],
