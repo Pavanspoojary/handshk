@@ -17,7 +17,7 @@ from unittest import mock
 from handshk.cli import _run_setup, main as cli_main
 from handshk.mcp_server import handle_request
 from handshk.store import HandshkError, Store
-from handshk.tui import TuiState, group_tasks
+from handshk.tui import TuiState, compute_visible_window, group_tasks
 
 
 class TestHandshkStore(unittest.TestCase):
@@ -751,6 +751,36 @@ class TestHandshkCliAndMcp(unittest.TestCase):
             self.assertEqual(state.selected_task()["id"], t1["id"])
         finally:
             store.close_db()
+
+    def test_tui_column_scroll_window_steps_one_by_one(self) -> None:
+        # 10 cards of height 6 with 1-row gaps: 7 cards fit in 7*6 + 6 = 48 rows.
+        heights = [6] * 10
+        available_h = 48
+        start = 0
+
+        # Initially cards 0..6 visible (3 hidden below).
+        start, end = compute_visible_window(heights, available_h, start, 6)
+        self.assertEqual((start, end), (0, 7))
+        self.assertEqual(len(heights) - end, 3)
+
+        # Stepping cursor down reveals hidden cards one by one: +2, +1, +0.
+        start, end = compute_visible_window(heights, available_h, start, 7)
+        self.assertEqual((start, end), (1, 8))
+        self.assertEqual(len(heights) - end, 2)
+
+        start, end = compute_visible_window(heights, available_h, start, 8)
+        self.assertEqual((start, end), (2, 9))
+        self.assertEqual(len(heights) - end, 1)
+
+        start, end = compute_visible_window(heights, available_h, start, 9)
+        self.assertEqual((start, end), (3, 10))
+        self.assertEqual(len(heights) - end, 0)
+
+        # Moving cursor back up scrolls window up cleanly.
+        start, end = compute_visible_window(heights, available_h, start, 2)
+        self.assertEqual((start, end), (2, 9))
+        start, end = compute_visible_window(heights, available_h, start, 0)
+        self.assertEqual((start, end), (0, 7))
 
     def test_scoped_ack_across_tui_cli_and_mcp(self) -> None:
         store, _ = Store.init(self.root)
