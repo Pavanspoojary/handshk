@@ -1,6 +1,6 @@
 {
   "name": "handshk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Minimal, low-token task graph and handoff mailbox for coding agents.",
   "license": "MIT",
   "bin": {
@@ -35,5 +35,8 @@
     "kanban",
     "cli",
     "task-graph"
-  ]
+  ],
+  "dependencies": {
+    "handshk": "^0.0.0-stage"
+  }
 }
