@@ -290,4 +290,6 @@ def format_board(
     if unread:
         out.append(pal.bold("MAILBOX:"))
         out.extend(format_message_line(m, pal) for m in unread)
+    if pal.enabled:
+        out.append(pal.dim("Tip: run 'handshk ui' for interactive mode (keys + mouse)."))
     return "\n".join(out)
