@@ -52,6 +52,67 @@ def _split_csv(value: str | None) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _run_setup(home: Path | None = None, bin_dir: Path | None = None, init_cwd: bool = False) -> dict[str, Any]:
+    """Install CLI aliases (handshk, handshake) and agent skill symlinks."""
+    repo = _repo_root()
+    entry = repo / "handshk.py"
+    skill_src = repo / "skills" / "handshk"
+    target_home = (home or Path.home()).resolve()
+    target_bin = (bin_dir or (target_home / ".local" / "bin")).resolve()
+
+    if not entry.is_file():
+        raise HandshkError(f"Entry point not found: {entry}")
+    if not skill_src.is_dir():
+        raise HandshkError(f"Skill directory not found: {skill_src}")
+
+    entry.chmod(entry.stat().st_mode | 0o111)
+    target_bin.mkdir(parents=True, exist_ok=True)
+    linked_bins: list[str] = []
+    for name in ("handshk", "handshake"):
+        link = target_bin / name
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(entry)
+        linked_bins.append(str(link))
+
+    skill_roots = [target_home / ".agents" / "skills"]
+    for marker, dest in (
+        (target_home / ".codex", target_home / ".codex" / "skills"),
+        (target_home / ".gemini" / "config", target_home / ".gemini" / "config" / "skills"),
+        (target_home / ".claude", target_home / ".claude" / "skills"),
+    ):
+        if marker.is_dir():
+            skill_roots.append(dest)
+
+    linked_skills: list[str] = []
+    for sroot in skill_roots:
+        sroot.mkdir(parents=True, exist_ok=True)
+        link = sroot / "handshk"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(skill_src)
+        linked_skills.append(str(link))
+
+    initialized_db: str | None = None
+    if init_cwd:
+        store, _ = Store.init()
+        try:
+            initialized_db = str(store.path)
+        finally:
+            store.close_db()
+
+    return {
+        "bins": linked_bins,
+        "skills": linked_skills,
+        "initialized_db": initialized_db,
+        "bin_on_path": shutil.which("handshk") is not None,
+    }
+
+
 def _run_doctor() -> dict[str, Any]:
     cwd = Path.cwd().resolve()
     root = find_root(cwd)
@@ -206,6 +267,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser("doctor", help="Check CLI, store, git, and skill setup")
     p_doctor.add_argument("--json", action="store_true")
 
+    p_setup = sub.add_parser("setup", help="Install CLI aliases and agent skills automatically")
+    p_setup.add_argument("--init", action="store_true", help="Also initialize .handshk/ here")
+    p_setup.add_argument("--json", action="store_true")
+
     p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio MCP server")
     p_mcp.add_argument("--root", default=None, help="Repository root containing .handshk/")
 
@@ -248,6 +313,22 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 state = "Initialized" if created else "Already initialized"
                 print(f"{pal.ok(state)}: {payload['db']}")
+            return 0
+
+        if args.command == "setup":
+            result = _run_setup(init_cwd=args.init)
+            if args.json:
+                _print_json(result)
+            else:
+                print(f"{pal.bold('HANDSHK setup')} complete")
+                for b in result["bins"]:
+                    print(f"  cli:   {pal.ok(b)}")
+                for s in result["skills"]:
+                    print(f"  skill: {pal.ok(s)}")
+                if result["initialized_db"]:
+                    print(f"  store: {pal.ok(result['initialized_db'])}")
+                if not result["bin_on_path"]:
+                    print(f"  {pal.warn('note:')} add ~/.local/bin to your PATH and reopen your shell")
             return 0
 
         if args.command == "doctor":
