@@ -118,68 +118,151 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _is_valid_req_id(value: Any) -> bool:
+    return value is None or (isinstance(value, (str, int)) and not isinstance(value, bool))
+
+
+def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id if _is_valid_req_id(req_id) else None,
+        "error": {"code": code, "message": message},
+    }
+
+
+def _require_str(args: dict[str, Any], key: str) -> str:
+    val = args.get(key)
+    if not isinstance(val, str):
+        raise ValueError(f"'{key}' must be a string")
+    return val
+
+
+def _optional_int(args: dict[str, Any], key: str, default: int) -> int:
+    val = args.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"'{key}' must be an integer")
+    return val
+
+
 def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
     """Execute one MCP tool call against the store."""
     if name == "handshk_prime":
-        data = store.prime(agent=args.get("agent"), limit=int(args.get("limit", 3)))
+        agent = args.get("agent")
+        if agent is not None and not isinstance(agent, str):
+            raise ValueError("'agent' must be a string")
+        data = store.prime(agent=agent, limit=_optional_int(args, "limit", 3))
         if args.get("include_diff"):
             data["diff_stat"] = diff_summary(store.root)
         return data
     if name == "handshk_ready":
-        return store.ready_tasks(limit=int(args.get("limit", 10)))
+        return store.ready_tasks(limit=_optional_int(args, "limit", 10))
     if name == "handshk_add":
+        blocked_by = args.get("blocked_by")
+        if blocked_by is not None and (
+            not isinstance(blocked_by, list) or not all(isinstance(x, str) for x in blocked_by)
+        ):
+            raise ValueError("'blocked_by' must be an array of strings")
+        spec = args.get("spec", "")
+        if not isinstance(spec, str):
+            raise ValueError("'spec' must be a string")
         return store.add_task(
-            title=args["title"],
-            spec=args.get("spec", ""),
-            blocked_by=args.get("blocked_by"),
-            priority=int(args.get("priority", 2)),
+            title=_require_str(args, "title"),
+            spec=spec,
+            blocked_by=blocked_by,
+            priority=_optional_int(args, "priority", 2),
         )
     if name == "handshk_claim":
-        return store.claim_task(args["task_id"], agent=args["agent"])
+        return store.claim_task(
+            _require_str(args, "task_id"),
+            agent=_require_str(args, "agent"),
+        )
     if name == "handshk_send":
+        kind = args.get("kind", "handoff")
+        if not isinstance(kind, str):
+            raise ValueError("'kind' must be a string")
+        task_id = args.get("task_id")
+        if task_id is not None and not isinstance(task_id, str):
+            raise ValueError("'task_id' must be a string")
         return store.send_message(
-            sender=args["sender"],
-            recipient=args["recipient"],
-            body=args["body"],
-            kind=args.get("kind", "handoff"),
-            task_id=args.get("task_id"),
+            sender=_require_str(args, "sender"),
+            recipient=_require_str(args, "recipient"),
+            body=_require_str(args, "body"),
+            kind=kind,
+            task_id=task_id,
         )
     if name == "handshk_inbox":
+        recipient = args.get("recipient")
+        if recipient is not None and not isinstance(recipient, str):
+            raise ValueError("'recipient' must be a string")
+        msg_ids = args.get("message_ids")
+        if msg_ids is not None and (
+            not isinstance(msg_ids, list)
+            or not all(isinstance(x, int) and not isinstance(x, bool) for x in msg_ids)
+        ):
+            raise ValueError("'message_ids' must be an array of integers")
         return store.inbox(
-            recipient=args.get("recipient"),
+            recipient=recipient,
             include_read=bool(args.get("include_read", False)),
             ack=bool(args.get("ack", False)),
-            limit=int(args.get("limit", 10)),
-            message_ids=args.get("message_ids"),
+            limit=_optional_int(args, "limit", 10),
+            message_ids=msg_ids,
         )
     if name == "handshk_close":
-        commit_ref = args.get("commit_ref") or head_short(store.root)
+        files = args.get("files")
+        if files is not None and (
+            not isinstance(files, list) or not all(isinstance(x, str) for x in files)
+        ):
+            raise ValueError("'files' must be an array of strings")
+        commit_raw = args.get("commit_ref")
+        if commit_raw is not None and not isinstance(commit_raw, str):
+            raise ValueError("'commit_ref' must be a string")
+        commit_ref = commit_raw or head_short(store.root)
         return store.close_task(
-            task_id=args["task_id"],
-            summary=args["summary"],
-            files=args.get("files"),
+            task_id=_require_str(args, "task_id"),
+            summary=_require_str(args, "summary"),
+            files=files,
             commit_ref=commit_ref,
         )
     if name == "handshk_search":
-        return store.search(query=args["query"], limit=int(args.get("limit", 5)))
+        return store.search(
+            query=_require_str(args, "query"),
+            limit=_optional_int(args, "limit", 5),
+        )
     raise HandshkError(f"Unknown tool: {name}")
 
 
-def handle_request(store: Store, msg: dict[str, Any]) -> dict[str, Any] | None:
-    """Handle one JSON-RPC 2.0 request. Returns None for notifications."""
-    method = msg.get("method", "")
-    req_id = msg.get("id")
-    params = msg.get("params") or {}
+def handle_request(store: Store, msg: Any) -> dict[str, Any] | None:
+    """Handle one JSON-RPC 2.0 request. Returns None for valid notifications."""
+    if not isinstance(msg, dict):
+        return _rpc_error(None, -32600, "Invalid Request: expected a JSON object")
 
-    if req_id is None:
+    has_id = "id" in msg
+    req_id = msg.get("id")
+    if has_id and not _is_valid_req_id(req_id):
+        return _rpc_error(None, -32600, "Invalid Request: id must be a string, number, or null")
+
+    method = msg.get("method")
+    if not isinstance(method, str) or not method:
+        return _rpc_error(req_id, -32600, "Invalid Request: method must be a non-empty string")
+
+    if "params" in msg and msg["params"] is not None and not isinstance(msg["params"], dict):
+        if not has_id:
+            return None
+        return _rpc_error(req_id, -32602, "Invalid params: expected an object")
+    params: dict[str, Any] = msg.get("params") or {}
+
+    if not has_id or req_id is None:
         return None
 
     if method == "initialize":
+        proto = params.get("protocolVersion", PROTOCOL_VERSION)
+        if not isinstance(proto, str):
+            return _rpc_error(req_id, -32602, "Invalid params: protocolVersion must be a string")
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "protocolVersion": params.get("protocolVersion", PROTOCOL_VERSION),
+                "protocolVersion": proto,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "handshk", "version": __version__},
             },
@@ -189,8 +272,13 @@ def handle_request(store: Store, msg: dict[str, Any]) -> dict[str, Any] | None:
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
-        name = params.get("name", "")
-        tool_args = params.get("arguments") or {}
+        name = params.get("name")
+        if not isinstance(name, str) or not name:
+            return _rpc_error(req_id, -32602, "Invalid params: tool name must be a non-empty string")
+        raw_args = params.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return _rpc_error(req_id, -32602, "Invalid params: arguments must be an object")
+        tool_args: dict[str, Any] = raw_args or {}
         try:
             out = dispatch_tool(store, name, tool_args)
             return {
@@ -210,11 +298,7 @@ def handle_request(store: Store, msg: dict[str, Any]) -> dict[str, Any] | None:
                     "isError": True,
                 },
             }
-    return {
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "error": {"code": -32601, "message": f"Method not found: {method}"},
-    }
+    return _rpc_error(req_id, -32601, f"Method not found: {method}")
 
 
 def serve(root: Path) -> int:
@@ -227,15 +311,15 @@ def serve(root: Path) -> int:
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError as exc:
-                err = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
-                }
+                err = _rpc_error(None, -32700, f"Parse error: {exc}")
                 sys.stdout.write(json.dumps(err) + "\n")
                 sys.stdout.flush()
                 continue
-            resp = handle_request(store, msg)
+            try:
+                resp = handle_request(store, msg)
+            except Exception as exc:
+                req_id = msg.get("id") if isinstance(msg, dict) else None
+                resp = _rpc_error(req_id, -32603, f"Internal error: {exc}")
             if resp is not None:
                 sys.stdout.write(json.dumps(resp) + "\n")
                 sys.stdout.flush()

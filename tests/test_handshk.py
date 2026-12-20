@@ -885,6 +885,49 @@ print("NO_CURSES_OK")
         self.assertIn("requires curses", proc.stderr)
         self.assertNotIn("Traceback", proc.stderr)
 
+    def test_mcp_stdio_survives_malformed_requests(self) -> None:
+        repo = Path(__file__).resolve().parent.parent
+        Store.init(self.root)[0].close_db()
+        lines = [
+            "{not-json",
+            "[]",
+            "\"hello\"",
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": 123}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": "bad"}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "handshk_add", "arguments": "bad"}}),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "handshk_add", "arguments": {"title": 123}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "handshk_ready", "arguments": {"limit": True}}}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps({"jsonrpc": "2.0", "id": 6, "method": "ping"}),
+        ]
+        proc = subprocess.run(
+            [sys.executable, str(repo / "handshk.py"), "mcp", "--root", str(self.root)],
+            input="\n".join(lines) + "\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        resps = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+        # 9 responses: valid notification produces none.
+        self.assertEqual(len(resps), 9)
+        self.assertEqual(resps[0]["error"]["code"], -32700)
+        self.assertIsNone(resps[0]["id"])
+        self.assertEqual(resps[1]["error"]["code"], -32600)
+        self.assertEqual(resps[2]["error"]["code"], -32600)
+        self.assertEqual(resps[3]["error"]["code"], -32600)
+        self.assertEqual(resps[3]["id"], 1)
+        self.assertEqual(resps[4]["error"]["code"], -32602)
+        self.assertEqual(resps[4]["id"], 2)
+        self.assertEqual(resps[5]["error"]["code"], -32602)
+        self.assertEqual(resps[5]["id"], 3)
+        self.assertTrue(resps[6]["result"]["isError"])
+        self.assertEqual(resps[6]["id"], 4)
+        self.assertTrue(resps[7]["result"]["isError"])
+        self.assertEqual(resps[7]["id"], 5)
+        self.assertEqual(resps[8], {"jsonrpc": "2.0", "id": 6, "result": {}})
+
 
 if __name__ == "__main__":
     unittest.main()
