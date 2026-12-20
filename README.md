@@ -54,7 +54,10 @@ Using `AGENTS.md` as a shared chat log forces every agent to re-read old resolve
 Automatically installs both `handshk` and `handshake` globally, and symlinks `skills/handshk` into `~/.agents/skills` plus every detected agent home (`~/.codex`, `~/.gemini/config`, `~/.claude`):
 
 ```bash
-# Directly from GitHub
+# From npm (recommended)
+npm install -g handshk
+
+# Or directly from GitHub
 npm install -g github:Pavanspoojary/handshk
 
 # Or from a local clone
