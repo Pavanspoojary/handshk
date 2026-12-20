@@ -344,15 +344,24 @@ class TestHandshkCliAndMcp(unittest.TestCase):
             fake_home = Path(fake_home_raw)
             (fake_home / ".codex").mkdir()
             (fake_home / ".gemini" / "config").mkdir(parents=True)
+            (fake_home / ".gemini" / "antigravity").mkdir(parents=True)
+            (fake_home / ".cursor").mkdir()
+            (fake_home / ".config" / "opencode").mkdir(parents=True)
 
             result = _run_setup(home=fake_home, init_cwd=True)
             self.assertTrue((fake_home / ".local" / "bin" / "handshk").is_symlink())
             self.assertTrue((fake_home / ".local" / "bin" / "handshake").is_symlink())
             self.assertTrue((fake_home / ".agents" / "skills" / "handshk" / "SKILL.md").is_file())
             self.assertTrue((fake_home / ".codex" / "skills" / "handshk" / "SKILL.md").is_file())
+            self.assertTrue((fake_home / ".gemini" / "skills" / "handshk" / "SKILL.md").is_file())
             self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "handshk" / "SKILL.md").is_file())
-            # Undetected agent home is not created unnecessarily.
+            self.assertTrue((fake_home / ".gemini" / "antigravity" / "skills" / "handshk" / "SKILL.md").is_file())
+            self.assertTrue((fake_home / ".cursor" / "skills" / "handshk" / "SKILL.md").is_file())
+            self.assertTrue((fake_home / ".config" / "opencode" / "skills" / "handshk" / "SKILL.md").is_file())
+            # Undetected agent homes are not created unnecessarily.
             self.assertFalse((fake_home / ".claude").exists())
+            self.assertFalse((fake_home / ".qwen").exists())
+            self.assertFalse((fake_home / ".copilot").exists())
             self.assertIsNotNone(result["initialized_db"])
 
     def test_tui_state_navigation_and_grouping(self) -> None:
