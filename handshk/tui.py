@@ -47,6 +47,7 @@ class TuiState:
     store: Store
     col: int = 0
     row: int = 0
+    col_scroll: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
     inbox_row: int = 0
     view: str = "board"  # "board" | "detail" | "inbox"
     status_msg: str = "[arrows] move  [a] add  [c] claim  [d] close  [r] release  [b] block  [m] msg  [i] inbox  [Enter] open  [q] quit"
@@ -70,6 +71,13 @@ class TuiState:
         self._clamp_row()
 
     def _clamp_row(self) -> None:
+        while len(self.col_scroll) < len(COL_META):
+            self.col_scroll.append(0)
+        for ci, col_items in enumerate(self.columns):
+            if not col_items:
+                self.col_scroll[ci] = 0
+            else:
+                self.col_scroll[ci] = max(0, min(self.col_scroll[ci], len(col_items) - 1))
         items = self.columns[self.col]
         if not items:
             self.row = 0
@@ -253,6 +261,54 @@ def _prompt(stdscr: curses.window, label: str, initial: str = "") -> str | None:
         stdscr.timeout(1500)
 
 
+def _card_layout(task: dict[str, Any], body_w: int) -> tuple[list[str], str, int]:
+    """Return (wrapped_title_lines, meta_line, card_height) for a task card."""
+    title_lines = textwrap.wrap(task["title"], width=max(8, body_w))[:2] or [""]
+    meta = ""
+    if task.get("owner") and task["status"] == "in_progress":
+        meta = f"@{task['owner']}"
+    elif task.get("open_blockers"):
+        meta = "wait: " + ",".join(task["open_blockers"])
+    elif task["status"] == "done" and task.get("commit_ref"):
+        meta = f"#{task['commit_ref']}"
+    card_h = 2 + 1 + len(title_lines) + (1 if meta else 0)
+    return title_lines, meta, card_h
+
+
+def compute_visible_window(
+    heights: list[int],
+    available_h: int,
+    start: int,
+    selected_row: int | None,
+) -> tuple[int, int]:
+    """Compute [start, end) slice of card indices keeping selected_row visible."""
+    n = len(heights)
+    if n == 0:
+        return 0, 0
+    start = max(0, min(start, n - 1))
+
+    def span_height(lo: int, hi: int) -> int:
+        # Card heights plus 1 blank row gap between consecutive cards.
+        return sum(heights[lo : hi + 1]) + max(0, hi - lo)
+
+    if selected_row is not None:
+        sel = max(0, min(selected_row, n - 1))
+        if sel < start:
+            start = sel
+        while start < sel and span_height(start, sel) > available_h:
+            start += 1
+
+    end = start
+    used = 0
+    while end < n:
+        extra = heights[end] + (1 if end > start else 0)
+        if end > start and used + extra > available_h:
+            break
+        used += extra
+        end += 1
+    return start, end
+
+
 def _draw_board(
     stdscr: curses.window,
     state: TuiState,
@@ -318,20 +374,28 @@ def _draw_board(
             _safe_addstr(stdscr, y + 1, x + 2, "no tasks".center(card_w), colors["dim"])
             continue
 
-        for ri, task in enumerate(items):
-            title_lines = textwrap.wrap(task["title"], width=max(8, body_w))[:2] or [""]
-            meta = ""
-            if task.get("owner") and task["status"] == "in_progress":
-                meta = f"@{task['owner']}"
-            elif task.get("open_blockers"):
-                meta = "wait: " + ",".join(task["open_blockers"])
-            elif task["status"] == "done" and task.get("commit_ref"):
-                meta = f"#{task['commit_ref']}"
-            card_h = 2 + 1 + len(title_lines) + (1 if meta else 0)
-            if y + card_h > board_bottom - 1:
-                _safe_addstr(stdscr, board_bottom - 2, x + 2, f"+{len(items) - ri} more".center(card_w), colors["dim"])
-                break
+        layouts = [_card_layout(task, body_w) for task in items]
+        heights = [layout[2] for layout in layouts]
+        # Reserve 1 row at bottom inside the column for "+N more".
+        available_h = max(1, (board_bottom - 2) - y)
+        prev_start = state.col_scroll[ci] if ci < len(state.col_scroll) else 0
+        start, end = compute_visible_window(
+            heights,
+            available_h,
+            prev_start,
+            state.row if col_active else None,
+        )
+        if ci < len(state.col_scroll):
+            state.col_scroll[ci] = start
 
+        if start > 0:
+            above_tag = f" +{start} above "
+            if len(above_tag) < col_w - 4:
+                _safe_addstr(stdscr, board_top + 2, x + 2, above_tag, colors["dim"])
+
+        for ri in range(start, end):
+            task = items[ri]
+            title_lines, meta, card_h = layouts[ri]
             selected = col_active and ri == state.row
             edge_attr = colors["selected_border"] if selected else colors[key]
             _draw_box(stdscr, y, x + 2, card_h, card_w, edge_attr)
@@ -374,6 +438,15 @@ def _draw_board(
 
             hits.append((y, y + card_h - 1, x + 2, x + 2 + card_w - 1, ci, ri))
             y += card_h + 1
+
+        if end < len(items):
+            _safe_addstr(
+                stdscr,
+                board_bottom - 2,
+                x + 2,
+                f"+{len(items) - end} more".center(card_w),
+                colors["dim"],
+            )
 
     # Rounded mailbox drawer
     mb_y = board_bottom
