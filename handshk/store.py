@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -55,8 +57,67 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, priority);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient, read_at);
+CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id);
 """
+
+FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(
+    id UNINDEXED,
+    title,
+    spec,
+    summary,
+    files,
+    tokenize='unicode61'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    msg_id UNINDEXED,
+    task_id UNINDEXED,
+    sender,
+    recipient,
+    kind,
+    body,
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS tasks_ai AFTER INSERT ON tasks BEGIN
+    INSERT INTO tasks_fts (id, title, spec, summary, files)
+    VALUES (new.id, new.title, new.spec, new.summary, new.files);
+END;
+
+CREATE TRIGGER IF NOT EXISTS tasks_ad AFTER DELETE ON tasks BEGIN
+    DELETE FROM tasks_fts WHERE id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS tasks_au AFTER UPDATE ON tasks BEGIN
+    DELETE FROM tasks_fts WHERE id = old.id;
+    INSERT INTO tasks_fts (id, title, spec, summary, files)
+    VALUES (new.id, new.title, new.spec, new.summary, new.files);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts (msg_id, task_id, sender, recipient, kind, body)
+    VALUES (new.id, COALESCE(new.task_id, ''), new.sender, new.recipient, new.kind, new.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE msg_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+    DELETE FROM messages_fts WHERE msg_id = old.id;
+    INSERT INTO messages_fts (msg_id, task_id, sender, recipient, kind, body)
+    VALUES (new.id, COALESCE(new.task_id, ''), new.sender, new.recipient, new.kind, new.body);
+END;
+"""
+
+
+def _fts_query(raw: str) -> str:
+    """Convert free-text query into safe quoted FTS5 prefix tokens."""
+    tokens = re.findall(r"[A-Za-z0-9_]+", raw)
+    return " AND ".join(f'"{t}"*' for t in tokens)
 
 
 class HandshkError(RuntimeError):
@@ -92,6 +153,42 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
+        self._ensure_indexes_and_fts()
+
+    def _ensure_indexes_and_fts(self) -> None:
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id)"
+        )
+        self._fts_enabled = False
+        try:
+            self._conn.executescript(FTS_SCHEMA)
+            self._fts_enabled = True
+        except sqlite3.OperationalError:
+            self._conn.commit()
+            return
+        # Backfill existing rows once if FTS index is out of sync (e.g. upgraded DB).
+        t_count = self._conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+        ft_count = self._conn.execute("SELECT COUNT(*) FROM tasks_fts").fetchone()[0]
+        if t_count != ft_count:
+            with self._conn:
+                self._conn.execute("DELETE FROM tasks_fts")
+                self._conn.execute(
+                    "INSERT INTO tasks_fts (id, title, spec, summary, files) "
+                    "SELECT id, title, spec, summary, files FROM tasks"
+                )
+        m_count = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        fm_count = self._conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0]
+        if m_count != fm_count:
+            with self._conn:
+                self._conn.execute("DELETE FROM messages_fts")
+                self._conn.execute(
+                    "INSERT INTO messages_fts (msg_id, task_id, sender, recipient, kind, body) "
+                    "SELECT id, COALESCE(task_id, ''), sender, recipient, kind, body FROM messages"
+                )
+        self._conn.commit()
 
     @classmethod
     def init(cls, root: Path | None = None) -> tuple["Store", bool]:
@@ -240,6 +337,123 @@ class Store:
     def integrity_check(self) -> str:
         row = self._conn.execute("PRAGMA integrity_check").fetchone()
         return str(row[0]) if row else "unknown"
+
+    def search(self, query: str, limit: int = 5) -> dict[str, list[dict[str, Any]]]:
+        """Search tasks and mailbox messages using FTS5 (LIKE fallback if unavailable)."""
+        query = query.strip()
+        if not query:
+            raise HandshkError("Search query cannot be empty.")
+        cap = max(1, limit)
+        fts_expr = _fts_query(query)
+        tasks: list[dict[str, Any]] = []
+        messages: list[dict[str, Any]] = []
+
+        if self._fts_enabled and fts_expr:
+            t_rows = self._conn.execute(
+                """
+                SELECT t.*
+                FROM tasks_fts f
+                JOIN tasks t ON t.id = f.id
+                WHERE tasks_fts MATCH ?
+                ORDER BY bm25(tasks_fts) ASC
+                LIMIT ?
+                """,
+                (fts_expr, cap),
+            ).fetchall()
+            tasks = [self._row_to_task(r) for r in t_rows]
+
+            m_rows = self._conn.execute(
+                """
+                SELECT m.*
+                FROM messages_fts f
+                JOIN messages m ON m.id = CAST(f.msg_id AS INTEGER)
+                WHERE messages_fts MATCH ?
+                ORDER BY bm25(messages_fts) ASC
+                LIMIT ?
+                """,
+                (fts_expr, cap),
+            ).fetchall()
+            messages = [dict(r) for r in m_rows]
+        else:
+            like = f"%{query}%"
+            t_rows = self._conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE title LIKE ? OR spec LIKE ? OR summary LIKE ? OR files LIKE ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (like, like, like, like, cap),
+            ).fetchall()
+            tasks = [self._row_to_task(r) for r in t_rows]
+
+            m_rows = self._conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE body LIKE ? OR sender LIKE ? OR recipient LIKE ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (like, like, like, cap),
+            ).fetchall()
+            messages = [dict(r) for r in m_rows]
+
+        return {"tasks": tasks, "messages": messages, "engine": "fts5" if self._fts_enabled else "like"}
+
+    def archive(self, older_than_days: int = 30, dry_run: bool = False) -> dict[str, Any]:
+        """Archive closed tasks and read messages older than N days to .handshk/archive.jsonl."""
+        if older_than_days < 0:
+            raise HandshkError("older_than_days must be >= 0.")
+        cutoff_dt = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=older_than_days)
+        cutoff = cutoff_dt.replace(microsecond=0).isoformat()
+        archive_path = self.root / DB_DIR / "archive.jsonl"
+
+        old_tasks = [
+            self._row_to_task(r)
+            for r in self._conn.execute(
+                "SELECT * FROM tasks WHERE status = 'done' AND updated_at <= ? ORDER BY updated_at ASC",
+                (cutoff,),
+            ).fetchall()
+        ]
+        old_msgs = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT * FROM messages WHERE read_at IS NOT NULL AND read_at <= ? ORDER BY id ASC",
+                (cutoff,),
+            ).fetchall()
+        ]
+
+        size_before = self.path.stat().st_size if self.path.is_file() else 0
+        if not dry_run and (old_tasks or old_msgs):
+            with archive_path.open("a", encoding="utf-8") as fh:
+                for t in old_tasks:
+                    fh.write(json.dumps({"type": "task", "data": t}) + "\n")
+                for m in old_msgs:
+                    fh.write(json.dumps({"type": "message", "data": m}) + "\n")
+            with self._conn:
+                if old_msgs:
+                    m_ids = [m["id"] for m in old_msgs]
+                    ph = ",".join("?" for _ in m_ids)
+                    self._conn.execute(f"DELETE FROM messages WHERE id IN ({ph})", m_ids)
+                if old_tasks:
+                    t_ids = [t["id"] for t in old_tasks]
+                    ph = ",".join("?" for _ in t_ids)
+                    self._conn.execute(f"DELETE FROM tasks WHERE id IN ({ph})", t_ids)
+            # VACUUM cannot run inside an open transaction.
+            self._conn.execute("VACUUM")
+        size_after = self.path.stat().st_size if self.path.is_file() else 0
+
+        return {
+            "dry_run": dry_run,
+            "older_than_days": older_than_days,
+            "cutoff": cutoff,
+            "archived_tasks": len(old_tasks),
+            "archived_messages": len(old_msgs),
+            "archive_path": str(archive_path) if (old_tasks or old_msgs) and not dry_run else None,
+            "bytes_before": size_before,
+            "bytes_after": size_after,
+            "bytes_saved": max(0, size_before - size_after),
+        }
 
     def _has_path(self, start: str, target: str) -> bool:
         seen: set[str] = set()
