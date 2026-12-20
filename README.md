@@ -159,6 +159,8 @@ Every command supports `--json`. Colors auto-enable on interactive TTYs and turn
 | `handshk ready [--limit]` | List only unblocked `open` tasks |
 | `handshk list [--status] [--limit]` | List tasks (`open`, `in_progress`, `blocked`, `done`) |
 | `handshk log [--limit]` | Show recent closed task summaries |
+| `handshk search "<query>" [--limit]` | Search tasks, specs, summaries, files, and messages via FTS5 |
+| `handshk archive [--days 30] [--dry-run]` | Export old closed tasks/read mail to `.handshk/archive.jsonl` and `VACUUM` |
 | `handshk claim <id> --as <agent>` | Atomically claim an unblocked task |
 | `handshk release <id>` | Release a claimed task back to `open` |
 | `handshk close <id> --summary "..." [--files] [--commit]` | Close task, save compact summary, unblock dependents |
@@ -193,7 +195,7 @@ Once installed, talk naturally in any agent session:
 
 ## MCP Server Wiring
 
-Expose `handshk_prime`, `handshk_ready`, `handshk_add`, `handshk_claim`, `handshk_send`, `handshk_inbox`, and `handshk_close` over stdio JSON-RPC 2.0:
+Expose `handshk_prime`, `handshk_ready`, `handshk_add`, `handshk_claim`, `handshk_send`, `handshk_inbox`, `handshk_close`, and `handshk_search` over stdio JSON-RPC 2.0:
 
 ```json
 {
