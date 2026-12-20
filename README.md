@@ -55,17 +55,26 @@ Every command supports `--json` for scripts and agents.
 
 | Command | Purpose |
 |---|---|
+| `handshk` | Run `prime` when initialized, or show quick setup hint |
 | `handshk init` | Create `.handshk/state.db` (WAL mode) |
 | `handshk add "<title>" [--spec] [--blocked-by] [--priority]` | Add a task |
+| `handshk show <id>` | Show full task details, blockers, dependents, and messages |
+| `handshk block <id> --by <blocker_id>` | Add a dependency with cycle detection |
 | `handshk ready [--limit]` | List only unblocked `open` tasks |
 | `handshk list [--status]` | List tasks |
+| `handshk log [--limit]` | Show recent closed task summaries |
 | `handshk claim <id> --as <agent>` | Claim an unblocked task |
+| `handshk release <id>` | Release a claimed task back to `open` |
 | `handshk close <id> --summary "..." [--files] [--commit]` | Close task, store compact memory, unblock dependents |
 | `handshk send "<body>" --from <a> --to <b> [--task] [--kind]` | Drop a short message (`handoff`, `question`, `review`, `note`) |
+| `handshk reply <msg_id> "<body>" --from <a> [--kind]` | Reply to a message (routes back to sender and task) |
 | `handshk inbox [--for <a>] [--all] [--ack]` | Read messages (peek by default) |
 | `handshk prime [--for <a>] [--limit] [--diff]` | Compact briefing for a fresh chat |
 | `handshk status` | One-line counts |
+| `handshk doctor` | Check CLI on `PATH`, git repo, DB integrity, and skill symlinks |
 | `handshk mcp [--root <dir>]` | Zero-dependency stdio MCP server |
+
+Colors are enabled automatically on interactive TTYs and disabled when piped, with `--json`, `--no-color`, or `NO_COLOR`.
 
 ## Agent Skill (`SKILL.md`)
 
