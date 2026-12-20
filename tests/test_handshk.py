@@ -208,10 +208,23 @@ class TestHandshkCliAndMcp(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Shipped A", log_out)
 
-        # Bare invocation after init renders prime.
+        # Bare invocation after init renders visual Kanban board.
         code, bare_out = self._run_cli()
         self.assertEqual(code, 0)
-        self.assertIn("HANDSHK |", bare_out)
+        self.assertIn("HANDSHK", bare_out)
+        self.assertIn("READY", bare_out)
+        self.assertIn("DONE", bare_out)
+
+        # Narrow width stacks columns cleanly instead of breaking borders.
+        code, narrow_out = self._run_cli("board", "--width", "50")
+        self.assertEqual(code, 0)
+        self.assertIn("IN PROGRESS (0)", narrow_out)
+
+        # Wide width draws 4 columns side by side.
+        code, wide_out = self._run_cli("board", "--width", "100")
+        self.assertEqual(code, 0)
+        self.assertIn("BLOCKED", wide_out)
+        self.assertIn("+", wide_out)
 
         code, doc_out = self._run_cli("doctor", "--json")
         self.assertEqual(code, 0)
