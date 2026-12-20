@@ -142,6 +142,55 @@ class TestHandshkStore(unittest.TestCase):
         self.assertEqual(len(detail["messages"]), 2)
         self.assertEqual(self.store.integrity_check(), "ok")
 
+    def test_fts_search_tasks_messages_and_safe_queries(self) -> None:
+        t1 = self.store.add_task("Fix OAuth callback", spec="Handle state mismatch")
+        self.store.close_task(
+            t1["id"],
+            summary="Validated nonce before token exchange",
+            files=["api/auth-callback.py"],
+        )
+        t2 = self.store.add_task("Build footer links")
+        self.store.send_message("codex", "antigravity", "Check auth-callback edge case", task_id=t1["id"])
+
+        hits = self.store.search("auth-callback", limit=5)
+        self.assertEqual(hits["engine"], "fts5")
+        self.assertEqual([t["id"] for t in hits["tasks"]], [t1["id"]])
+        self.assertEqual(len(hits["messages"]), 1)
+
+        # Punctuated/empty-token edge cases do not crash.
+        self.assertEqual(self.store.search("nonce", limit=5)["tasks"][0]["id"], t1["id"])
+        self.assertEqual(self.store.search("nonexistent_xyz")["tasks"], [])
+        self.assertNotIn(t2["id"], [t["id"] for t in self.store.search("oauth")["tasks"]])
+
+    def test_archive_dry_run_and_jsonl_compaction(self) -> None:
+        old_t = self.store.add_task("Old finished task")
+        self.store.close_task(old_t["id"], summary="Done long ago")
+        active_t = self.store.add_task("Still active")
+        self.store.claim_task(active_t["id"], "antigravity")
+        m_old = self.store.send_message("codex", "antigravity", "Old read note")
+        self.store.inbox(recipient="antigravity", ack=True)
+        self.store.send_message("codex", "antigravity", "Fresh unread note")
+
+        dry = self.store.archive(older_than_days=0, dry_run=True)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["archived_tasks"], 1)
+        self.assertEqual(dry["archived_messages"], 1)
+        # Dry run deletes nothing.
+        self.assertEqual(self.store.counts()["done"], 1)
+
+        res = self.store.archive(older_than_days=0, dry_run=False)
+        self.assertEqual(res["archived_tasks"], 1)
+        self.assertEqual(res["archived_messages"], 1)
+        self.assertEqual(self.store.counts()["done"], 0)
+        self.assertEqual(self.store.counts()["in_progress"], 1)
+        self.assertEqual(self.store.counts()["unread"], 1)
+        archive_file = Path(res["archive_path"])
+        lines = [json.loads(ln) for ln in archive_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({ln["type"] for ln in lines}, {"task", "message"})
+        self.assertEqual(lines[1]["data"]["id"], m_old["id"])
+        # FTS index stays in sync after archival delete.
+        self.assertEqual(self.store.search("Old finished")["tasks"], [])
+
 
 class TestHandshkCliAndMcp(unittest.TestCase):
     def setUp(self) -> None:
@@ -234,6 +283,14 @@ class TestHandshkCliAndMcp(unittest.TestCase):
         self.assertTrue(doc["store"]["initialized"])
         self.assertEqual(doc["store"]["integrity"], "ok")
 
+        code, s_out = self._run_cli("search", "Shipped", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(s_out)["tasks"][0]["id"], ta)
+
+        code, a_out = self._run_cli("archive", "--days", "0", "--dry-run", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(a_out)["archived_tasks"], 1)
+
     def test_mcp_protocol_flow(self) -> None:
         store, _ = Store.init(self.root)
         try:
@@ -248,6 +305,7 @@ class TestHandshkCliAndMcp(unittest.TestCase):
             tool_names = {t["name"] for t in list_resp["result"]["tools"]}
             self.assertIn("handshk_prime", tool_names)
             self.assertIn("handshk_send", tool_names)
+            self.assertIn("handshk_search", tool_names)
 
             add_resp = handle_request(
                 store,
