@@ -221,11 +221,12 @@ class TestHandshkCliAndMcp(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("IN PROGRESS (0)", narrow_out)
 
-        # Wide width draws 4 columns side by side.
+        # Wide width draws 4 rounded columns side by side.
         code, wide_out = self._run_cli("board", "--width", "100")
         self.assertEqual(code, 0)
         self.assertIn("BLOCKED", wide_out)
-        self.assertIn("+", wide_out)
+        self.assertIn("╭", wide_out)
+        self.assertIn("╰", wide_out)
 
         code, doc_out = self._run_cli("doctor", "--json")
         self.assertEqual(code, 0)
