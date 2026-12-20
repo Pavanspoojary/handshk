@@ -6,3 +6,4 @@ build/
 .venv/
 .handshk/
 .DS_Store
+node_modules/
