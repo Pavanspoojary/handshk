@@ -12,12 +12,22 @@ Inspired by Beads' dependency-aware ready queue (`init`, `prime`, `ready`, `clai
 
 ## Quickstart
 
-Run directly (no install required):
+One-command install (links `handshk` and `handshake` into `~/.local/bin`, registers skills for detected agents — Codex, Antigravity/Gemini, Claude, and `~/.agents/skills`, then runs `handshk doctor`):
 ```bash
-./handshk.py init
+./install.sh
 ```
 
-Or install globally as `handshk`:
+To also initialize `.handshk/state.db` in the current repo:
+```bash
+./install.sh --init
+```
+
+Or run setup anytime via the CLI:
+```bash
+handshk setup [--init]
+```
+
+Optional editable install via pip:
 ```bash
 python3 -m pip install -e .
 ```
@@ -72,6 +82,7 @@ Every command supports `--json` for scripts and agents.
 | `handshk inbox [--for <a>] [--all] [--ack]` | Read messages (peek by default) |
 | `handshk prime [--for <a>] [--limit] [--diff]` | Compact briefing for a fresh chat |
 | `handshk status` | One-line counts |
+| `handshk setup [--init]` | Link `handshk`/`handshake` CLIs and register skills for detected agents |
 | `handshk doctor` | Check CLI on `PATH`, git repo, DB integrity, and skill symlinks |
 | `handshk mcp [--root <dir>]` | Zero-dependency stdio MCP server |
 
@@ -79,14 +90,7 @@ Colors are enabled automatically on interactive TTYs and disabled when piped, wi
 
 ## Agent Skill (`SKILL.md`)
 
-Install the bundled skill once so Codex, Antigravity, and other agents drive HANDSHK from plain English without manual terminal commands:
-
-```bash
-ln -s "$(pwd)/skills/handshk" ~/.agents/skills/handshk
-ln -s "$(pwd)/skills/handshk" ~/.codex/skills/handshk
-ln -s "$(pwd)/skills/handshk" ~/.gemini/config/skills/handshk
-ln -s "$(pwd)/handshk.py" ~/.local/bin/handshk
-```
+`./install.sh` (or `handshk setup`) registers `skills/handshk` automatically for every detected agent (`~/.agents/skills`, `~/.codex/skills`, `~/.gemini/config/skills`, `~/.claude/skills`) and links both `handshk` and `handshake` on `PATH`.
 
 Then ask any agent: *"check handshk"*, *"add this task in handshk"*, *"hand this off to codex"*, or *"close hs-1 with a summary"*.
 
