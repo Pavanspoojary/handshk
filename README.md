@@ -1,0 +1,89 @@
+# HANDSHK
+
+Minimal, low-token task graph and handoff mailbox for coding agents (Codex, Antigravity, Claude Code, or any CLI/MCP agent).
+
+Inspired by Beads' dependency-aware ready queue (`init`, `prime`, `ready`, `claim`, `close`) and Agent Mail's mailbox (`send`, `inbox`), built with **zero external dependencies** (pure Python 3 stdlib + SQLite in `.handshk/state.db`).
+
+## Why
+- Keeps `AGENTS.md` strictly for static project rules.
+- Preserves past work as short closing summaries instead of raw chat transcripts.
+- Saves tokens: `handshk prime` returns only active tasks, top ready tasks, unread mail, and recent summaries (plus optional bounded `git diff --stat`).
+- Non-destructive `inbox` peek by default so inspecting never steals mail from an agent.
+
+## Quickstart
+
+Run directly (no install required):
+```bash
+./handshk.py init
+```
+
+Or install globally as `handshk`:
+```bash
+python3 -m pip install -e .
+```
+
+### Core Loop (Codex plans, Antigravity builds)
+
+```bash
+# 1. Initialize once per repo (add .handshk/ to .gitignore for local-only state)
+handshk init
+
+# 2. Planner adds tasks with dependencies
+handshk add "Build auth API" --spec "POST /login + tests" --priority 1
+handshk add "Build login UI" --blocked-by hs-1
+
+# 3. Any new agent chat bootstraps cheaply
+handshk prime --for antigravity --diff
+
+# 4. Builder claims only unblocked work
+handshk claim hs-1 --as antigravity
+
+# 5. Send a short handoff or review request
+handshk send "Ready for diff review." --from antigravity --to codex --task hs-1 --kind review
+
+# 6. Peek or acknowledge unread messages
+handshk inbox --for codex
+handshk inbox --for codex --ack
+
+# 7. Close with a short summary (auto-unblocks dependents)
+handshk close hs-1 --summary "Added /login endpoint and passing unit tests" --files api/auth.py
+```
+
+Every command supports `--json` for scripts and agents.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `handshk init` | Create `.handshk/state.db` (WAL mode) |
+| `handshk add "<title>" [--spec] [--blocked-by] [--priority]` | Add a task |
+| `handshk ready [--limit]` | List only unblocked `open` tasks |
+| `handshk list [--status]` | List tasks |
+| `handshk claim <id> --as <agent>` | Claim an unblocked task |
+| `handshk close <id> --summary "..." [--files] [--commit]` | Close task, store compact memory, unblock dependents |
+| `handshk send "<body>" --from <a> --to <b> [--task] [--kind]` | Drop a short message (`handoff`, `question`, `review`, `note`) |
+| `handshk inbox [--for <a>] [--all] [--ack]` | Read messages (peek by default) |
+| `handshk prime [--for <a>] [--limit] [--diff]` | Compact briefing for a fresh chat |
+| `handshk status` | One-line counts |
+| `handshk mcp [--root <dir>]` | Zero-dependency stdio MCP server |
+
+## MCP Wiring
+
+Expose `handshk_prime`, `handshk_ready`, `handshk_add`, `handshk_claim`, `handshk_send`, `handshk_inbox`, and `handshk_close` to any MCP-compatible agent:
+
+```json
+{
+  "mcpServers": {
+    "handshk": {
+      "command": "python3",
+      "args": ["/path/to/002/handshk.py", "mcp", "--root", "/path/to/your/repo"]
+    }
+  }
+}
+```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
