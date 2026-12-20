@@ -29,20 +29,29 @@ def head_short(cwd: Path) -> str:
 
 
 def diff_summary(cwd: Path, max_lines: int = 20) -> str:
-    """Return compact git diff --stat output capped at max_lines."""
-    out = _run_git(cwd, ["diff", "--stat"])
-    if out is None:
+    """Return compact summary of staged, unstaged, and untracked changes without double counting."""
+    status = _run_git(cwd, ["status", "--short"])
+    if status is None:
         return ""
-    if not out:
-        status = _run_git(cwd, ["status", "--short"]) or ""
-        if not status:
-            return "clean"
+    if not status:
+        return "clean"
+
+    lines: list[str] = []
+    if head_short(cwd):
+        tracked = _run_git(cwd, ["diff", "HEAD", "--stat"]) or ""
+    else:
+        tracked = _run_git(cwd, ["diff", "--cached", "--stat"]) or ""
+    if tracked:
+        lines.extend(tracked.splitlines())
+
+    untracked = _run_git(cwd, ["ls-files", "--others", "--exclude-standard"]) or ""
+    for path in untracked.splitlines():
+        if path:
+            lines.append(f"?? {path}")
+
+    if not lines:
         lines = status.splitlines()
-        head = lines[:max_lines]
-        if len(lines) > max_lines:
-            head.append(f"... (+{len(lines) - max_lines} more)")
-        return "\n".join(head)
-    lines = out.splitlines()
+
     if len(lines) > max_lines:
         return "\n".join([*lines[:max_lines], f"... (+{len(lines) - max_lines} more)"])
     return "\n".join(lines)

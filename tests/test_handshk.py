@@ -928,6 +928,49 @@ print("NO_CURSES_OK")
         self.assertEqual(resps[7]["id"], 5)
         self.assertEqual(resps[8], {"jsonrpc": "2.0", "id": 6, "result": {}})
 
+    def test_git_diff_summary_includes_staged_unstaged_and_untracked(self) -> None:
+        def git(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True, text=True)
+
+        git("init")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        (self.root / ".gitignore").write_text(".handshk/\n", encoding="utf-8")
+        (self.root / "both.txt").write_text("base\n", encoding="utf-8")
+        (self.root / "idx_only.txt").write_text("base\n", encoding="utf-8")
+        (self.root / "wt_only.txt").write_text("base\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "init")
+
+        self._run_cli("init")
+        code, clean_out = self._run_cli("prime", "--diff", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(clean_out)["diff_stat"], "clean")
+
+        # Staged and unstaged edits on same file, separate files, and untracked path.
+        (self.root / "both.txt").write_text("base\nstaged\n", encoding="utf-8")
+        git("add", "both.txt")
+        (self.root / "both.txt").write_text("base\nstaged\nunstaged\n", encoding="utf-8")
+
+        (self.root / "idx_only.txt").write_text("base\nstaged\n", encoding="utf-8")
+        git("add", "idx_only.txt")
+
+        (self.root / "wt_only.txt").write_text("base\nunstaged\n", encoding="utf-8")
+        (self.root / "new_untracked.txt").write_text("hello\n", encoding="utf-8")
+
+        code, out = self._run_cli("prime", "--diff", "--json")
+        self.assertEqual(code, 0)
+        summary = json.loads(out)["diff_stat"]
+        self.assertIn("both.txt", summary)
+        self.assertIn("idx_only.txt", summary)
+        self.assertIn("wt_only.txt", summary)
+        self.assertIn("?? new_untracked.txt", summary)
+        # No double counting of any path.
+        self.assertEqual(summary.count("both.txt"), 1)
+        self.assertEqual(summary.count("idx_only.txt"), 1)
+        self.assertEqual(summary.count("wt_only.txt"), 1)
+        self.assertEqual(summary.count("new_untracked.txt"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
