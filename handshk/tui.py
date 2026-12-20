@@ -143,8 +143,9 @@ def _init_colors() -> dict[str, int]:
     curses.init_pair(4, curses.COLOR_RED, bg)
     curses.init_pair(5, curses.COLOR_MAGENTA, bg)
     pairs["in_progress"] = curses.color_pair(1) | curses.A_BOLD
-    pairs["selected_border"] = curses.color_pair(1) | curses.A_BOLD
-    pairs["blocked"] = curses.color_pair(2) | curses.A_BOLD
+    pairs["selected_border"] = curses.color_pair(5) | curses.A_BOLD
+    pairs["blocked"] = curses.color_pair(4) | curses.A_BOLD
+    pairs["mailbox_unread"] = curses.color_pair(2) | curses.A_BOLD
     pairs["done"] = curses.color_pair(3) | curses.A_BOLD
     pairs["alert"] = curses.color_pair(4) | curses.A_BOLD
     pairs["keycap"] = curses.color_pair(5) | curses.A_BOLD
@@ -346,7 +347,7 @@ def _draw_board(
 
     # Rounded mailbox drawer
     mb_y = board_bottom
-    mb_attr = colors["blocked"] if state.unread else colors["dim"]
+    mb_attr = colors.get("mailbox_unread", colors["header"]) if state.unread else colors["dim"]
     mb_title = (
         f"MAILBOX ({len(state.unread)} unread) - [i] open  [m] send"
         if state.unread
@@ -444,7 +445,7 @@ def _draw_inbox(stdscr: curses.window, state: TuiState, colors: dict[str, int]) 
             break
         ref = f" ({m['task_id']})" if m.get("task_id") else ""
         tag = "[read]" if m.get("read_at") else "[new]"
-        attr = colors["dim"] if m.get("read_at") else colors["blocked"]
+        attr = colors["dim"] if m.get("read_at") else colors.get("mailbox_unread", colors["header"])
         _safe_addstr(
             stdscr,
             y,
