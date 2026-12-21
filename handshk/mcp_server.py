@@ -99,6 +99,7 @@ TOOLS: list[dict[str, Any]] = [
                 "summary": {"type": "string"},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "commit_ref": {"type": "string"},
+                "agent": {"type": "string", "description": "Optional owner check before closing"},
             },
             "required": ["task_id", "summary"],
         },
@@ -216,12 +217,16 @@ def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
         commit_raw = args.get("commit_ref")
         if commit_raw is not None and not isinstance(commit_raw, str):
             raise ValueError("'commit_ref' must be a string")
+        agent = args.get("agent")
+        if agent is not None and not isinstance(agent, str):
+            raise ValueError("'agent' must be a string")
         commit_ref = commit_raw or head_short(store.root)
         return store.close_task(
             task_id=_require_str(args, "task_id"),
             summary=_require_str(args, "summary"),
             files=files,
             commit_ref=commit_ref,
+            agent=agent,
         )
     if name == "handshk_search":
         return store.search(
