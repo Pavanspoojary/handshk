@@ -294,6 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_release = sub.add_parser("release", help="Release a claimed task back to open")
     p_release.add_argument("task_id")
+    p_release.add_argument("--as", dest="agent", default=None, help="Verify task is owned by this agent")
     p_release.add_argument("--json", action="store_true")
 
     p_close = sub.add_parser("close", help="Close a task with a compact summary")
@@ -301,6 +302,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_close.add_argument("--summary", required=True, help="Short outcome summary")
     p_close.add_argument("--files", default="", help="Comma-separated modified files")
     p_close.add_argument("--commit", dest="commit_ref", default="", help="Commit SHA (auto if omitted)")
+    p_close.add_argument("--as", dest="agent", default=None, help="Verify task is owned by this agent")
     p_close.add_argument("--json", action="store_true")
 
     p_send = sub.add_parser("send", help="Send a short handoff or question to another agent")
@@ -549,7 +551,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if args.command == "release":
-                task = store.release_task(args.task_id)
+                task = store.release_task(args.task_id, agent=args.agent)
                 if args.json:
                     _print_json(task)
                 else:
@@ -563,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
                     summary=args.summary,
                     files=_split_csv(args.files),
                     commit_ref=commit_ref,
+                    agent=args.agent,
                 )
                 if args.json:
                     _print_json(task)
