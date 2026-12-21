@@ -253,42 +253,55 @@ class Store:
         )
         return f"hs-{n}"
 
+    def _rows_to_tasks(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        ids = [r["id"] for r in rows]
+        ph = ",".join("?" for _ in ids)
+        all_blockers: dict[str, list[str]] = {tid: [] for tid in ids}
+        for r in self._conn.execute(
+            f"SELECT task_id, blocker_id FROM deps WHERE task_id IN ({ph}) ORDER BY blocker_id",
+            ids,
+        ).fetchall():
+            all_blockers[r["task_id"]].append(r["blocker_id"])
+        open_blockers: dict[str, list[str]] = {tid: [] for tid in ids}
+        for r in self._conn.execute(
+            f"""
+            SELECT d.task_id, d.blocker_id
+            FROM deps d
+            JOIN tasks t ON t.id = d.blocker_id
+            WHERE d.task_id IN ({ph}) AND t.status != 'done'
+            ORDER BY d.blocker_id
+            """,
+            ids,
+        ).fetchall():
+            open_blockers[r["task_id"]].append(r["blocker_id"])
+        return [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "spec": row["spec"],
+                "status": row["status"],
+                "owner": row["owner"],
+                "priority": row["priority"],
+                "summary": row["summary"],
+                "files": [f for f in row["files"].split(",") if f],
+                "commit_ref": row["commit_ref"],
+                "blocked_by": all_blockers[row["id"]],
+                "open_blockers": open_blockers[row["id"]],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
+
     def _row_to_task(self, row: sqlite3.Row) -> dict[str, Any]:
-        blockers = [
-            r["blocker_id"]
-            for r in self._conn.execute(
-                "SELECT blocker_id FROM deps WHERE task_id = ? ORDER BY blocker_id",
-                (row["id"],),
-            ).fetchall()
-        ]
-        open_blockers = [
-            r["blocker_id"]
-            for r in self._conn.execute(
-                """
-                SELECT d.blocker_id
-                FROM deps d
-                JOIN tasks t ON t.id = d.blocker_id
-                WHERE d.task_id = ? AND t.status != 'done'
-                ORDER BY d.blocker_id
-                """,
-                (row["id"],),
-            ).fetchall()
-        ]
-        return {
-            "id": row["id"],
-            "title": row["title"],
-            "spec": row["spec"],
-            "status": row["status"],
-            "owner": row["owner"],
-            "priority": row["priority"],
-            "summary": row["summary"],
-            "files": [f for f in row["files"].split(",") if f],
-            "commit_ref": row["commit_ref"],
-            "blocked_by": blockers,
-            "open_blockers": open_blockers,
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
+        return self._rows_to_tasks([row])[0]
+
+    def data_version(self) -> int:
+        """Return SQLite PRAGMA data_version to detect external commits cheaply."""
+        row = self._conn.execute("PRAGMA data_version").fetchone()
+        return int(row[0]) if row else 0
 
     def get_task(self, task_id: str) -> dict[str, Any]:
         row = self._conn.execute(
@@ -323,7 +336,13 @@ class Store:
         """Link blocker_id as a prerequisite of task_id with cycle detection."""
         blocker_id = blocker_id.strip()
         with self._write_tx():
-            self.get_task(task_id)
+            task = self.get_task(task_id)
+            if task["status"] == "done":
+                raise HandshkError(f"Task {task_id} is already done.")
+            if task["status"] == "in_progress":
+                raise HandshkError(
+                    f"Task {task_id} is in_progress (release it before adding blockers)."
+                )
             self.get_task(blocker_id)
             if task_id == blocker_id or self._has_path(blocker_id, task_id):
                 raise HandshkError(f"Dependency cycle detected: {task_id} -> {blocker_id}")
@@ -333,16 +352,25 @@ class Store:
             )
             return self.get_task(task_id)
 
-    def release_task(self, task_id: str) -> dict[str, Any]:
+    def release_task(self, task_id: str, agent: str | None = None) -> dict[str, Any]:
         """Release a claimed task back to open state."""
+        clean_agent = agent.strip() if agent else None
         with self._write_tx():
             task = self.get_task(task_id)
             if task["status"] == "done":
                 raise HandshkError(f"Task {task_id} is already done.")
-            self._conn.execute(
-                "UPDATE tasks SET status = 'open', owner = NULL, updated_at = ? WHERE id = ?",
-                (_now(), task_id),
-            )
+            if clean_agent and task["owner"] and task["owner"] != clean_agent:
+                raise HandshkError(
+                    f"Task {task_id} is claimed by {task['owner']}, not {clean_agent}."
+                )
+            sql = "UPDATE tasks SET status = 'open', owner = NULL, updated_at = ? WHERE id = ? AND status != 'done'"
+            params: list[Any] = [_now(), task_id]
+            if clean_agent:
+                sql += " AND (owner IS NULL OR owner = ?)"
+                params.append(clean_agent)
+            cur = self._conn.execute(sql, params)
+            if cur.rowcount != 1:
+                raise HandshkError(f"Task {task_id} could not be released.")
             return self.get_task(task_id)
 
     def recent_done(self, limit: int = 10) -> list[dict[str, Any]]:
@@ -355,7 +383,7 @@ class Store:
             """,
             (max(1, limit),),
         ).fetchall()
-        return [self._row_to_task(r) for r in rows]
+        return self._rows_to_tasks(rows)
 
     def integrity_check(self) -> str:
         row = self._conn.execute("PRAGMA integrity_check").fetchone()
@@ -389,7 +417,7 @@ class Store:
                 """,
                 (fts_expr, cap),
             ).fetchall()
-            tasks = [self._row_to_task(r) for r in t_rows]
+            tasks = self._rows_to_tasks(t_rows)
 
             m_rows = self._conn.execute(
                 """
@@ -418,7 +446,7 @@ class Store:
                 """,
                 (like, like, like, like, cap),
             ).fetchall()
-            tasks = [self._row_to_task(r) for r in t_rows]
+            tasks = self._rows_to_tasks(t_rows)
 
             m_rows = self._conn.execute(
                 """
@@ -513,9 +541,8 @@ class Store:
         size_before = self.path.stat().st_size if self.path.is_file() else 0
 
         if dry_run:
-            old_tasks = [
-                self._row_to_task(r)
-                for r in self._conn.execute(
+            old_tasks = self._rows_to_tasks(
+                self._conn.execute(
                     """
                     SELECT t.* FROM tasks t
                     WHERE t.status = 'done'
@@ -528,7 +555,7 @@ class Store:
                     """,
                     (cutoff,),
                 ).fetchall()
-            ]
+            )
             old_msgs = [
                 dict(r)
                 for r in self._conn.execute(
@@ -538,9 +565,8 @@ class Store:
             ]
         else:
             with self._write_tx():
-                old_tasks = [
-                    self._row_to_task(r)
-                    for r in self._conn.execute(
+                old_tasks = self._rows_to_tasks(
+                    self._conn.execute(
                         """
                         SELECT t.* FROM tasks t
                         WHERE t.status = 'done'
@@ -553,7 +579,7 @@ class Store:
                         """,
                         (cutoff,),
                     ).fetchall()
-                ]
+                )
                 old_msgs = [
                     dict(r)
                     for r in self._conn.execute(
@@ -664,14 +690,34 @@ class Store:
             """,
             (max(1, limit),),
         ).fetchall()
-        return [self._row_to_task(r) for r in rows]
+        return self._rows_to_tasks(rows)
 
     def list_tasks(
         self, status: str | None = None, limit: int = 20
     ) -> list[dict[str, Any]]:
         if status and status not in VALID_STATUSES:
             raise HandshkError(f"Invalid status: {status}")
-        if status:
+        if status == "blocked":
+            rows = self._conn.execute(
+                """
+                SELECT t.*
+                FROM tasks t
+                WHERE t.status = 'blocked'
+                   OR (
+                       t.status = 'open'
+                       AND EXISTS (
+                           SELECT 1
+                           FROM deps d
+                           JOIN tasks b ON b.id = d.blocker_id
+                           WHERE d.task_id = t.id AND b.status != 'done'
+                       )
+                   )
+                ORDER BY t.priority ASC, t.updated_at DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+        elif status:
             rows = self._conn.execute(
                 """
                 SELECT * FROM tasks WHERE status = ?
@@ -694,7 +740,7 @@ class Store:
                 """,
                 (max(1, limit),),
             ).fetchall()
-        return [self._row_to_task(r) for r in rows]
+        return self._rows_to_tasks(rows)
 
     def claim_task(self, task_id: str, agent: str) -> dict[str, Any]:
         agent = agent.strip()
@@ -732,29 +778,37 @@ class Store:
         summary: str,
         files: list[str] | None = None,
         commit_ref: str = "",
+        agent: str | None = None,
     ) -> dict[str, Any]:
         summary = summary.strip()
         if not summary:
             raise HandshkError("Closing summary is required to preserve compact memory.")
+        clean_agent = agent.strip() if agent else None
         clean_files = ",".join(f.strip() for f in (files or []) if f.strip())
         now = _now()
         with self._write_tx():
             task = self.get_task(task_id)
             if task["status"] == "done":
                 raise HandshkError(f"Task {task_id} is already done.")
+            if clean_agent and task["status"] == "in_progress" and task["owner"] and task["owner"] != clean_agent:
+                raise HandshkError(
+                    f"Task {task_id} is claimed by {task['owner']}, not {clean_agent}."
+                )
             if task["open_blockers"]:
                 joined = ", ".join(task["open_blockers"])
                 raise HandshkError(f"Task {task_id} is blocked by: {joined}")
-            cur = self._conn.execute(
-                """
+            sql = """
                 UPDATE tasks
                 SET status = 'done', summary = ?, files = ?, commit_ref = ?, updated_at = ?
                 WHERE id = ? AND status != 'done'
-                """,
-                (summary, clean_files, commit_ref.strip(), now, task_id),
-            )
+                """
+            params: list[Any] = [summary, clean_files, commit_ref.strip(), now, task_id]
+            if clean_agent:
+                sql += " AND (owner IS NULL OR owner = ?)"
+                params.append(clean_agent)
+            cur = self._conn.execute(sql, params)
             if cur.rowcount != 1:
-                raise HandshkError(f"Task {task_id} is already done.")
+                raise HandshkError(f"Task {task_id} could not be closed.")
             unblocked = [
                 r["id"]
                 for r in self._conn.execute(
