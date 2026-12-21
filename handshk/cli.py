@@ -13,6 +13,7 @@ from . import __version__
 from .git_ctx import diff_summary, head_short
 from .mcp_server import serve as serve_mcp
 from .store import HandshkError, Store, VALID_MSG_KINDS, VALID_STATUSES, find_root
+from .updater import maybe_auto_update
 from .ui import (
     Palette,
     format_board,
@@ -357,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command is None:
+            maybe_auto_update(_repo_root(), __version__)
             root = find_root()
             if root is None:
                 print(
