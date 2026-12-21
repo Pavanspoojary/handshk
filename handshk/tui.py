@@ -57,6 +57,7 @@ class TuiState:
     unread: list[dict[str, Any]] = field(default_factory=list)
     all_messages: list[dict[str, Any]] = field(default_factory=list)
     counts: dict[str, int] = field(default_factory=dict)
+    _data_version: int = -1
 
     def __post_init__(self) -> None:
         self.refresh()
@@ -67,8 +68,17 @@ class TuiState:
         self.unread = self.store.inbox(include_read=False, ack=False, limit=20, newest_first=True)
         self.all_messages = self.store.inbox(include_read=True, ack=False, limit=30, newest_first=True)
         self.counts = self.store.counts()
+        self._data_version = self.store.data_version()
         self.col = max(0, min(self.col, len(COL_META) - 1))
         self._clamp_row()
+
+    def refresh_if_changed(self) -> bool:
+        """Refresh only when another connection committed to SQLite."""
+        ver = self.store.data_version()
+        if ver == self._data_version:
+            return False
+        self.refresh()
+        return True
 
     def _clamp_row(self) -> None:
         while len(self.col_scroll) < len(COL_META):
@@ -655,27 +665,30 @@ def _handle_action(stdscr: curses.window, state: TuiState, key: str) -> None:
 
 def _run_curses(stdscr: curses.window, store: Store) -> int:
     curses.curs_set(0)
-    curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+    curses.mousemask(curses.ALL_MOUSE_EVENTS)
     stdscr.keypad(True)
     stdscr.timeout(1500)
     colors = _init_colors()
     state = TuiState(store=store)
     hits: list[tuple[int, int, int, int, int, int]] = []
+    dirty = True
 
     while True:
-        stdscr.erase()
-        max_y, _ = stdscr.getmaxyx()
-        if state.view == "board":
-            hits = _draw_board(stdscr, state, colors)
-        elif state.view == "detail":
-            hits = []
-            _draw_detail(stdscr, state, colors)
-        else:
-            hits = []
-            _draw_inbox(stdscr, state, colors)
+        if dirty:
+            stdscr.erase()
+            max_y, _ = stdscr.getmaxyx()
+            if state.view == "board":
+                hits = _draw_board(stdscr, state, colors)
+            elif state.view == "detail":
+                hits = []
+                _draw_detail(stdscr, state, colors)
+            else:
+                hits = []
+                _draw_inbox(stdscr, state, colors)
 
-        _safe_addstr(stdscr, max_y - 1, 0, f" {state.status_msg} ", colors["dim"])
-        stdscr.refresh()
+            _safe_addstr(stdscr, max_y - 1, 0, f" {state.status_msg} ", colors["dim"])
+            stdscr.refresh()
+            dirty = False
 
         try:
             ch = stdscr.getch()
@@ -683,7 +696,12 @@ def _run_curses(stdscr: curses.window, store: Store) -> int:
             return 0
 
         if ch == -1:
-            state.refresh()
+            if state.refresh_if_changed():
+                dirty = True
+            continue
+
+        if ch == curses.KEY_RESIZE:
+            dirty = True
             continue
 
         if ch == curses.KEY_MOUSE:
@@ -701,6 +719,7 @@ def _run_curses(stdscr: curses.window, store: Store) -> int:
                         state.row = ri
                         if already or (bstate & curses.BUTTON1_DOUBLE_CLICKED):
                             state.view = "detail"
+                        dirty = True
                         break
             continue
 
@@ -708,30 +727,40 @@ def _run_curses(stdscr: curses.window, store: Store) -> int:
             if state.view != "board":
                 state.view = "board"
                 state.set_flash("Back to board.")
+                dirty = True
                 continue
             return 0
 
         try:
             if ch in (curses.KEY_RIGHT, ord("l")) and state.view == "board":
                 state.move_col(1)
+                dirty = True
             elif ch in (curses.KEY_LEFT, ord("h")) and state.view == "board":
                 state.move_col(-1)
+                dirty = True
             elif ch in (curses.KEY_DOWN, ord("j")) and state.view in ("board", "inbox"):
                 state.move_row(1)
+                dirty = True
             elif ch in (curses.KEY_UP, ord("k")) and state.view in ("board", "inbox"):
                 state.move_row(-1)
+                dirty = True
             elif ch in (ord("\n"), ord("\r"), curses.KEY_ENTER) and state.view == "board":
                 if state.selected_task():
                     state.view = "detail"
+                    dirty = True
             elif ch == ord("i"):
                 state.view = "board" if state.view == "inbox" else "inbox"
+                dirty = True
             elif ch in (ord("g"), ord("R")):
                 state.refresh()
                 state.set_flash("Refreshed.")
+                dirty = True
             elif ch in (ord("a"), ord("c"), ord("r"), ord("d"), ord("x"), ord("b"), ord("m")):
                 _handle_action(stdscr, state, chr(ch))
+                dirty = True
         except HandshkError as exc:
             state.set_flash(f"error: {exc}")
+            dirty = True
 
 
 def run_tui(store: Store) -> int:
