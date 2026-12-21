@@ -1041,6 +1041,114 @@ print("NO_CURSES_OK")
         self.assertEqual(summary.count("wt_only.txt"), 1)
         self.assertEqual(summary.count("new_untracked.txt"), 1)
 
+    def test_auto_updater_modes_cache_and_opt_out(self) -> None:
+        from handshk.updater import is_newer, maybe_auto_update
+
+        self.assertTrue(is_newer("0.1.4", "0.1.3"))
+        self.assertTrue(is_newer("1.0.0", "0.9.9"))
+        self.assertFalse(is_newer("0.1.3", "0.1.3"))
+        self.assertFalse(is_newer("0.1.2", "0.1.3"))
+        self.assertFalse(is_newer("invalid", "0.1.3"))
+
+        cache = self.root / "update-check.json"
+        err = io.StringIO()
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if "status" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        # Clean git checkout updates via git pull --ff-only.
+        git_root = self.root / "git_repo"
+        (git_root / ".git").mkdir(parents=True)
+        res = maybe_auto_update(
+            git_root,
+            "0.1.3",
+            cache_path=cache,
+            fetcher=lambda: "0.2.0",
+            run_cmd=fake_run,
+            now_fn=lambda: 1000.0,
+            err_stream=err,
+        )
+        self.assertEqual(res["status"], "updated")
+        self.assertTrue(any("pull" in c and "--ff-only" in c for c in calls))
+        self.assertIn("auto-updated 0.1.3 -> 0.2.0", err.getvalue())
+
+        # Within cache interval, skips network fetcher entirely.
+        fetched = []
+        cached_res = maybe_auto_update(
+            git_root,
+            "0.1.3",
+            cache_path=cache,
+            fetcher=lambda: (fetched.append(1) or "0.9.0"),
+            run_cmd=fake_run,
+            now_fn=lambda: 1060.0,
+            err_stream=err,
+        )
+        self.assertEqual(cached_res["status"], "cached")
+        self.assertEqual(fetched, [])
+
+        # Dirty git checkout skips pull and warns.
+        err_dirty = io.StringIO()
+
+        def dirty_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            if "status" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="M handshk/cli.py\n", stderr="")
+            raise AssertionError("git pull must not run on dirty tree")
+
+        res_dirty = maybe_auto_update(
+            git_root,
+            "0.1.3",
+            cache_path=self.root / "dirty-cache.json",
+            fetcher=lambda: "0.2.0",
+            run_cmd=dirty_run,
+            now_fn=lambda: 2000.0,
+            err_stream=err_dirty,
+        )
+        self.assertEqual(res_dirty["status"], "available")
+        self.assertIn("working tree has local changes", err_dirty.getvalue())
+
+        # npm install runs npm install -g handshk@latest.
+        npm_root = self.root / "node_modules" / "handshk"
+        npm_root.mkdir(parents=True)
+        npm_calls: list[list[str]] = []
+
+        def npm_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            npm_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        res_npm = maybe_auto_update(
+            npm_root,
+            "0.1.3",
+            cache_path=self.root / "npm-cache.json",
+            fetcher=lambda: "0.2.0",
+            run_cmd=npm_run,
+            now_fn=lambda: 3000.0,
+            err_stream=io.StringIO(),
+        )
+        self.assertEqual(res_npm["status"], "updated")
+        self.assertEqual(npm_calls[0][-3:], ["install", "-g", "handshk@latest"])
+
+        # HANDSHK_NO_UPDATE=1 disables check.
+        old = os.environ.get("HANDSHK_NO_UPDATE")
+        os.environ["HANDSHK_NO_UPDATE"] = "1"
+        try:
+            res_off = maybe_auto_update(
+                git_root,
+                "0.1.3",
+                cache_path=self.root / "off-cache.json",
+                fetcher=lambda: (_ for _ in ()).throw(AssertionError("should not fetch")),
+                err_stream=io.StringIO(),
+            )
+            self.assertEqual(res_off["status"], "disabled")
+        finally:
+            if old is None:
+                os.environ.pop("HANDSHK_NO_UPDATE", None)
+            else:
+                os.environ["HANDSHK_NO_UPDATE"] = old
+
 
 if __name__ == "__main__":
     unittest.main()
