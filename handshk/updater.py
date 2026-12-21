@@ -17,7 +17,7 @@ from typing import Any, Callable
 from . import __version__
 
 REGISTRY_URL = "https://registry.npmjs.org/handshk/latest"
-CHECK_INTERVAL_SECONDS = 6 * 60 * 60
+CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 REQUEST_TIMEOUT_SECONDS = 2.0
 INSTALL_TIMEOUT_SECONDS = 60.0
 
