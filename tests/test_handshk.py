@@ -430,6 +430,46 @@ class TestHandshkStore(unittest.TestCase):
         self.assertEqual(mid_done["summary"], winners[0])
         self.assertEqual(self.store.ready_tasks()[0]["id"], leaf["id"])
 
+    def test_blocked_filter_block_guards_ownership_and_data_version(self) -> None:
+        t1 = self.store.add_task("Base task")
+        t2 = self.store.add_task("Waiting task", blocked_by=[t1["id"]])
+
+        # list --status blocked now surfaces open tasks with open blockers.
+        blocked = self.store.list_tasks(status="blocked")
+        self.assertEqual([t["id"] for t in blocked], [t2["id"]])
+
+        # Claiming t1 prevents blocking t1 while in_progress.
+        self.store.claim_task(t1["id"], "antigravity")
+        with self.assertRaises(HandshkError):
+            self.store.add_blocker(t1["id"], t2["id"])
+
+        # Ownership check rejects release/close by a different agent.
+        with self.assertRaises(HandshkError):
+            self.store.release_task(t1["id"], agent="codex")
+        with self.assertRaises(HandshkError):
+            self.store.close_task(t1["id"], summary="Hijack", agent="codex")
+
+        # Owner can release and re-claim, then close cleanly.
+        self.assertEqual(self.store.release_task(t1["id"], agent="antigravity")["status"], "open")
+        self.store.claim_task(t1["id"], "antigravity")
+        closed = self.store.close_task(t1["id"], summary="Done by owner", agent="antigravity")
+        self.assertEqual(closed["status"], "done")
+
+        # Closing t1 unblocks t2 so list --status blocked is now empty.
+        self.assertEqual(self.store.list_tasks(status="blocked"), [])
+
+        # Blocking a done task is rejected.
+        with self.assertRaises(HandshkError):
+            self.store.add_blocker(t1["id"], t2["id"])
+
+        # refresh_if_changed skips reload when no external commit occurred, updates on external commit.
+        state = TuiState(store=self.store)
+        self.assertFalse(state.refresh_if_changed())
+        with Store(self.root) as other:
+            other.add_task("External task")
+        self.assertTrue(state.refresh_if_changed())
+        self.assertTrue(any(t["title"] == "External task" for t in state.tasks))
+
 
 class TestHandshkCliAndMcp(unittest.TestCase):
     def setUp(self) -> None:
