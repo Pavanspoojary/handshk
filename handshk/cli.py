@@ -262,8 +262,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_board.add_argument("--limit", type=int, default=40, help="Max tasks loaded onto board")
     p_board.add_argument("--json", action="store_true")
 
-    sub.add_parser("ui", aliases=["tui"], help="Launch interactive Kanban TUI (mouse + keyboard)")
-
     p_init = sub.add_parser("init", help="Initialize .handshk/state.db in current repo")
     p_init.add_argument("--share-from", type=Path, help="Link an existing board from another Git worktree")
     p_init.add_argument("--json", action="store_true")
@@ -424,6 +422,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
             with Store(root) as store:
+                if sys.stdin.isatty() and sys.stdout.isatty():
+                    from .tui import run_tui
+                    return run_tui(store)
                 tasks = store.list_tasks(limit=40)
                 unread = store.inbox(include_read=False, ack=False, limit=5)
                 print(format_board(tasks, unread, store.counts(), pal=pal))
@@ -502,18 +503,6 @@ def main(argv: list[str] | None = None) -> int:
             return serve_mcp(root)
 
         with _open_store() as store:
-            if args.command in ("ui", "tui"):
-                if not sys.stdin.isatty() or not sys.stdout.isatty():
-                    raise HandshkError("Interactive UI requires a TTY terminal. Use: handshk board")
-                try:
-                    from .tui import run_tui
-                except ImportError as exc:
-                    raise HandshkError(
-                        "Interactive UI requires curses (unavailable in this Python build). "
-                        "Use 'handshk board' or install windows-curses on Windows."
-                    ) from exc
-                return run_tui(store)
-
             if args.command == "board":
                 tasks = store.list_tasks(limit=args.limit)
                 unread = store.inbox(include_read=False, ack=False, limit=5)

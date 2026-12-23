@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from handshk.dashboard import dashboard
 from handshk.store import Store
+from handshk.tui import TuiState
 
 
 class BoardHistoryTests(unittest.TestCase):
@@ -22,6 +23,28 @@ class BoardHistoryTests(unittest.TestCase):
         self.store._conn.execute("UPDATE tasks SET updated_at='2020-01-01T00:00:00+00:00' WHERE id=?",
                                  (task["id"],))
         return task["id"]
+
+    def test_done_paging_and_selection(self):
+        for i in range(122):
+            self.completed(f"Task {i}")
+        new = self.store.add_task("Latest", priority=3)
+        self.store.close_task(new["id"], "ok")
+        state = TuiState(self.store)
+        self.assertEqual(state.selected_task()["id"], new["id"])
+        self.assertLess(len(state.columns[3]), 123)
+        for _ in range(122):
+            state.move_row(1)
+        self.assertEqual(state.row, 122)
+        self.assertEqual(len({t["id"] for t in state.columns[3]}), 123)
+        previous = state.selected_task()["id"]
+        with Store(self.root) as other:
+            other.close_task(other.add_task("New arrival")["id"], "ok")
+        self.assertTrue(state.refresh_if_changed())
+        self.assertEqual(state.selected_task()["id"], previous)
+        state.search("latest")
+        self.assertEqual(state.selected_task()["id"], new["id"])
+        state.search("")
+        self.assertEqual(state.counts["done"], 124)
 
     def test_auto_retains_mail_review_and_graph_links(self):
         old = self.completed("Historical changes")

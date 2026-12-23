@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+import sys
 import textwrap
 from dataclasses import dataclass, field
 from typing import Any
@@ -14,30 +16,14 @@ except ImportError:  # pragma: no cover - platform dependent (e.g. Windows witho
 from .git_ctx import head_short
 from .store import HandshkError, Store
 
-COL_META = (
-    ("READY", "ready", "○"),
-    ("BLOCKED", "blocked", "◆"),
-    ("IN PROGRESS", "in_progress", "●"),
-    ("DONE", "done", "✓"),
+from .board import (
+    COL_META, clip as _clip, compute_column_widths, compute_visible_window,
+    group_tasks, layout, cells,
 )
 
 
-def group_tasks(tasks: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """Partition tasks into READY, BLOCKED, IN PROGRESS, DONE columns."""
-    ready: list[dict[str, Any]] = []
-    blocked: list[dict[str, Any]] = []
-    active: list[dict[str, Any]] = []
-    done: list[dict[str, Any]] = []
-    for t in tasks:
-        if t["status"] == "done":
-            done.append(t)
-        elif t["status"] == "in_progress":
-            active.append(t)
-        elif t.get("open_blockers"):
-            blocked.append(t)
-        else:
-            ready.append(t)
-    return [ready, blocked, active, done]
+HELP = "[q] Quit  [/] Search  [s] Settings  [i] Mail  [Enter] Open  [a] Add  [c] Claim  [d] Close  [r] Release  [b] Block  [m] Send"
+PAGE = 50
 
 
 @dataclass
@@ -48,9 +34,11 @@ class TuiState:
     col: int = 0
     row: int = 0
     col_scroll: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
+    positions: list[int] = field(default_factory=lambda: [0] * 4)
+    query: str = ""
     inbox_row: int = 0
     view: str = "board"  # "board" | "detail" | "inbox"
-    status_msg: str = "[arrows] move  [a] add  [c] claim  [d] close  [r] release  [b] block  [m] msg  [i] inbox  [Enter] open  [q] quit"
+    status_msg: str = HELP
     default_agent: str = "antigravity"
     tasks: list[dict[str, Any]] = field(default_factory=list)
     columns: list[list[dict[str, Any]]] = field(default_factory=lambda: [[], [], [], []])
@@ -63,14 +51,30 @@ class TuiState:
         self.refresh()
 
     def refresh(self) -> None:
-        self.tasks = self.store.list_tasks(limit=100)
+        previous = self.selected_task()
+        self._data_version = self.store.data_version()
+        self.counts = self.store.counts()
+        active = self.counts["open"] + self.counts["in_progress"]
+        depth = max(PAGE, self.positions[3] + PAGE, self.row + PAGE if self.col == 3 else 0)
+        self.tasks = self.store.list_tasks(limit=active + depth)
         self.columns = group_tasks(self.tasks)
+        if self.query:
+            self.columns[3] = self.store.search_done(self.query)
         self.unread = self.store.inbox(include_read=False, ack=False, limit=20, newest_first=True)
         self.all_messages = self.store.inbox(include_read=True, ack=False, limit=30, newest_first=True)
-        self.counts = self.store.counts()
-        self._data_version = self.store.data_version()
-        self.col = max(0, min(self.col, len(COL_META) - 1))
+        if previous:
+            self.row = next((i for i, task in enumerate(self.columns[self.col])
+                             if task["id"] == previous["id"]), self.row)
+        if not self.columns[self.col] and not self.query:
+            self.col = next((i for i, items in enumerate(self.columns) if items), 0)
         self._clamp_row()
+
+    def search(self, query: str) -> None:
+        self.query = query.strip()
+        self.col = 3
+        self.refresh()
+        self.col_scroll[3] = self.positions[3] = self.row = 0
+        self.status_msg = HELP
 
     def refresh_if_changed(self) -> bool:
         """Refresh only when another connection committed to SQLite."""
@@ -99,7 +103,9 @@ class TuiState:
             self.inbox_row = max(0, min(self.inbox_row, len(self.all_messages) - 1))
 
     def move_col(self, delta: int) -> None:
+        self.positions[self.col] = self.row
         self.col = (self.col + delta) % len(COL_META)
+        self.row = self.positions[self.col]
         self._clamp_row()
 
     def move_row(self, delta: int) -> None:
@@ -110,10 +116,15 @@ class TuiState:
             self.inbox_row = max(0, min(self.inbox_row + delta, len(self.all_messages) - 1))
             return
         items = self.columns[self.col]
-        if not items:
-            self.row = 0
-            return
-        self.row = max(0, min(self.row + delta, len(items) - 1))
+        target = max(0, self.row + delta)
+        if (self.col == 3 and not self.query and target + 10 >= len(items)
+                and len(items) < self.counts["done"]):
+            if self.refresh_if_changed():
+                items = self.columns[self.col]
+                target = max(0, self.row + delta)
+            if self.col == 3:
+                items.extend(self.store.recent_done(max(PAGE, target + 1 - len(items)), offset=len(items)))
+        self.row = min(target, max(0, len(items) - 1))
 
     def selected_message(self) -> dict[str, Any] | None:
         if not self.all_messages or self.inbox_row >= len(self.all_messages):
@@ -136,16 +147,6 @@ class TuiState:
 
     def set_flash(self, text: str) -> None:
         self.status_msg = text
-
-
-def _clip(text: str, width: int) -> str:
-    if width <= 0:
-        return ""
-    if len(text) <= width:
-        return text
-    if width == 1:
-        return text[:1]
-    return text[: width - 1] + "~"
 
 
 def _safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -> None:
@@ -202,49 +203,14 @@ def _init_colors() -> dict[str, int]:
     return pairs
 
 
-def _progress_bar(done: int, total: int, width: int = 12) -> str:
-    if total <= 0:
-        return f"[{'░' * width}] 0%"
-    filled = max(0, min(width, round((done / total) * width)))
-    pct = round((done / total) * 100)
-    return f"[{'█' * filled}{'░' * (width - filled)}] {pct}%"
-
-
-def _draw_box(
-    win: curses.window,
-    y: int,
-    x: int,
-    h: int,
-    w: int,
-    attr: int,
-    title: str = "",
-    title_attr: int = 0,
-) -> None:
-    if h < 2 or w < 4:
-        return
-    inner = w - 2
-    if title:
-        label = _clip(f" {title} ", inner - 2)
-        fill = max(0, inner - 1 - len(label))
-        _safe_addstr(win, y, x, "╭─", attr)
-        _safe_addstr(win, y, x + 2, label, title_attr or attr)
-        _safe_addstr(win, y, x + 2 + len(label), "─" * fill + "╮", attr)
-    else:
-        _safe_addstr(win, y, x, "╭" + "─" * inner + "╮", attr)
-    for row in range(y + 1, y + h - 1):
-        _safe_addstr(win, row, x, "│", attr)
-        _safe_addstr(win, row, x + w - 1, "│", attr)
-    _safe_addstr(win, y + h - 1, x, "╰" + "─" * inner + "╯", attr)
-
-
 def _prompt(stdscr: curses.window, label: str, initial: str = "") -> str | None:
     """Single-line prompt at the bottom row. ESC cancels and returns None."""
-    max_y, max_x = stdscr.getmaxyx()
     buf = list(initial)
     stdscr.timeout(-1)
     curses.curs_set(1)
     try:
         while True:
+            max_y, max_x = stdscr.getmaxyx()
             stdscr.move(max_y - 1, 0)
             stdscr.clrtoeol()
             prefix = f"{label}: "
@@ -254,6 +220,10 @@ def _prompt(stdscr: curses.window, label: str, initial: str = "") -> str | None:
             _safe_addstr(stdscr, max_y - 1, len(prefix), shown)
             stdscr.refresh()
             ch = stdscr.get_wch()
+            if ch == "\x1b" and not hasattr(curses, "BUTTON5_PRESSED"):
+                if _legacy_mouse(stdscr) is not None:
+                    stdscr.timeout(-1)
+                    continue
             if ch in ("\n", "\r"):
                 return "".join(buf).strip()
             if ch == "\x1b":
@@ -271,354 +241,18 @@ def _prompt(stdscr: curses.window, label: str, initial: str = "") -> str | None:
         stdscr.timeout(1500)
 
 
-def compute_column_widths(
-    usable: int,
-    counts: list[int],
-    gutter: int = 1,
-) -> list[int]:
-    """Allocate terminal width proportionally so populated columns get more room without stretching."""
-    n = len(counts)
-    if n == 0:
-        return []
-    avail = max(n, usable - gutter * (n - 1))
-    has_empty = any(c == 0 for c in counts)
-    has_filled = any(c > 0 for c in counts)
-    if not has_empty or not has_filled or avail < n * 21:
-        weights = [1.0] * n
-    else:
-        weights = [1.5 if c > 0 else 1.0 for c in counts]
-
-    total_w = sum(weights)
-    raw = [(w / total_w) * avail for w in weights]
-    widths = [max(1, int(x)) for x in raw]
-    diff = avail - sum(widths)
-    order = sorted(range(n), key=lambda i: raw[i] - int(raw[i]), reverse=True)
-    idx = 0
-    step = 1 if diff > 0 else -1
-    for _ in range(abs(diff)):
-        target = order[idx % n]
-        if step < 0 and widths[target] <= 1:
-            idx += 1
-            continue
-        widths[target] += step
-        idx += 1
-    return widths
-
-
-def _card_layout(task: dict[str, Any], body_w: int, max_title_lines: int = 2) -> tuple[list[str], str, int]:
-    """Return (wrapped_title_lines, meta_line, card_height) for a task card."""
-    title_lines = textwrap.wrap(task["title"], width=max(8, body_w))[:max_title_lines] or [""]
-    if len(title_lines) == max_title_lines and len(task["title"]) > sum(len(ln) for ln in title_lines) + max_title_lines:
-        title_lines[-1] = _clip(title_lines[-1], max(8, body_w))
-    meta = ""
-    if task.get("owner") and task["status"] == "in_progress":
-        meta = f"@{task['owner']}"
-    elif task.get("open_blockers"):
-        meta = "wait: " + ",".join(task["open_blockers"])
-    elif task["status"] == "done" and task.get("commit_ref"):
-        meta = f"#{task['commit_ref']}"
-    card_h = 2 + 1 + len(title_lines) + (1 if meta else 0)
-    return title_lines, meta, card_h
-
-
-def compute_visible_window(
-    heights: list[int],
-    available_h: int,
-    start: int,
-    selected_row: int | None,
-) -> tuple[int, int]:
-    """Compute [start, end) slice of card indices keeping selected_row visible."""
-    n = len(heights)
-    if n == 0:
-        return 0, 0
-    start = max(0, min(start, n - 1))
-
-    def span_height(lo: int, hi: int) -> int:
-        # Card heights plus 1 blank row gap between consecutive cards.
-        return sum(heights[lo : hi + 1]) + max(0, hi - lo)
-
-    if selected_row is not None:
-        sel = max(0, min(selected_row, n - 1))
-        if sel < start:
-            start = sel
-        while start < sel and span_height(start, sel) > available_h:
-            start += 1
-
-    end = start
-    used = 0
-    while end < n:
-        extra = heights[end] + (1 if end > start else 0)
-        if end > start and used + extra > available_h:
-            break
-        used += extra
-        end += 1
-    return start, end
-
-
-def _draw_compact_board(
-    stdscr: curses.window,
-    state: TuiState,
-    colors: dict[str, int],
-    max_y: int,
-    max_x: int,
-) -> list[tuple[int, int, int, int, int, int]]:
-    """Single-column tabbed board for narrow terminals (< 72 cols)."""
-    hits: list[tuple[int, int, int, int, int, int]] = []
-    tab_x = 1
-    for ci, (label, key, glyph) in enumerate(COL_META):
-        short = "PROG" if key == "in_progress" else label.split()[0]
-        tab = f" {glyph}{short}:{len(state.columns[ci])} "
-        active = ci == state.col
-        attr = (colors[key] | curses.A_REVERSE) if active else colors["dim"]
-        if tab_x + len(tab) < max_x:
-            _safe_addstr(stdscr, 2, tab_x, tab, attr)
-        tab_x += len(tab) + 1
-
-    board_x = 1
-    board_top = 3
-    board_w = max(20, max_x - 2)
-    mb_h = 3 if max_y >= 16 else 0
-    board_h = max(6, max_y - board_top - mb_h - 1)
-    board_bottom = board_top + board_h
-    label, key, glyph = COL_META[state.col]
-    items = state.columns[state.col]
-    _draw_box(stdscr, board_top, board_x, board_h, board_w, colors[key], title=f"{glyph} {label} ({len(items)})", title_attr=colors[key])
-
-    y = board_top + 1
-    card_w = board_w - 4
-    body_w = max(8, card_w - 4)
-    if not items:
-        _safe_addstr(stdscr, y + 1, board_x + 2, "no tasks".center(card_w), colors["dim"])
-    else:
-        layouts = [_card_layout(task, body_w, max_title_lines=2) for task in items]
-        heights = [layout[2] for layout in layouts]
-        available_h = max(1, (board_bottom - 2) - y)
-        prev_start = state.col_scroll[state.col] if state.col < len(state.col_scroll) else 0
-        start, end = compute_visible_window(heights, available_h, prev_start, state.row)
-        if state.col < len(state.col_scroll):
-            state.col_scroll[state.col] = start
-        for ri in range(start, end):
-            task = items[ri]
-            title_lines, meta, card_h = layouts[ri]
-            selected = ri == state.row
-            edge_attr = colors["selected_border"] if selected else colors[key]
-            _draw_box(stdscr, y, board_x + 2, card_h, card_w, edge_attr)
-            marker = "▸ " if selected else ""
-            id_text = f"{marker}{task['id']}"
-            prio_text = f"P{task['priority']}"
-            gap = max(1, body_w - len(id_text) - len(prio_text))
-            _safe_addstr(stdscr, y + 1, board_x + 4, _clip(id_text, body_w - len(prio_text) - 1), (colors["selected_border"] | curses.A_REVERSE) if selected else colors["header"])
-            _safe_addstr(stdscr, y + 1, board_x + 4 + min(body_w - len(prio_text), len(id_text) + gap), prio_text, colors["alert"] if task["priority"] == 1 else colors["dim"])
-            for offset, ln in enumerate(title_lines):
-                _safe_addstr(stdscr, y + 2 + offset, board_x + 4, _clip(ln, body_w), curses.A_BOLD if selected else 0)
-            if meta:
-                _safe_addstr(stdscr, y + 2 + len(title_lines), board_x + 4, _clip(meta, body_w), colors["dim"])
-            hits.append((y, y + card_h - 1, board_x + 2, board_x + 2 + card_w - 1, state.col, ri))
-            y += card_h + 1
-        if end < len(items):
-            _safe_addstr(stdscr, board_bottom - 2, board_x + 2, f"+{len(items) - end} more".center(card_w), colors["dim"])
-
-    if mb_h >= 3:
-        mb_attr = colors.get("mailbox_unread", colors["header"]) if state.unread else colors["dim"]
-        mb_title = f"MAILBOX ({len(state.unread)}) [i]" if state.unread else "MAILBOX [i]"
-        _draw_box(stdscr, board_bottom, board_x, mb_h, board_w, mb_attr, title=mb_title, title_attr=mb_attr)
-        line = state.unread[0]["body"] if state.unread else "No unread messages."
-        _safe_addstr(stdscr, board_bottom + 1, board_x + 2, _clip(line, board_w - 4), 0 if state.unread else colors["dim"])
-    return hits
-
-
-def _draw_board(
-    stdscr: curses.window,
-    state: TuiState,
-    colors: dict[str, int],
-) -> list[tuple[int, int, int, int, int, int]]:
-    """Draw responsive rounded-card Kanban board filling the terminal width."""
-    max_y, max_x = stdscr.getmaxyx()
-    hits: list[tuple[int, int, int, int, int, int]] = []
-    c = state.counts
-    total = c.get("open", 0) + c.get("in_progress", 0) + c.get("done", 0)
-    bar_w = 12 if max_x >= 110 else (8 if max_x >= 72 else 6)
-    bar = _progress_bar(c.get("done", 0), total, width=bar_w)
-    blocked_n = max(0, c.get("open", 0) - c.get("ready", 0))
-    _safe_addstr(stdscr, 0, 1, "HANDSHK", colors["header"])
-    _safe_addstr(
-        stdscr,
-        0,
-        10,
-        bar,
-        colors["done"] if total > 0 and c.get("done", 0) == total else colors["in_progress"],
-    )
-    stats = (
-        f"ready:{c.get('ready', 0)}  blocked:{blocked_n}  "
-        f"active:{c.get('in_progress', 0)}  done:{c.get('done', 0)}  "
-        f"unread:{c.get('unread', 0)}"
-    )
-    _safe_addstr(stdscr, 0, 10 + len(bar) + 2, stats, colors["dim"])
-    size_tag = f"{max_x}x{max_y}"
-    if max_x >= len(stats) + len(bar) + 24:
-        _safe_addstr(stdscr, 0, max_x - len(size_tag) - 1, size_tag, colors["dim"])
-
-    if max_x < 40 or max_y < 12:
-        _safe_addstr(stdscr, 2, 1, "Terminal too small. Resize to at least 40x12.", colors["alert"])
-        return hits
-
-    if max_x < 72:
-        return _draw_compact_board(stdscr, state, colors, max_y, max_x)
-
-    n_cols = len(COL_META)
-    gutter = 1
-    board_x = 1
-    usable = max_x - 2
-    col_widths = compute_column_widths(usable, [len(state.columns[i]) for i in range(n_cols)], gutter=gutter)
-    total_board_w = sum(col_widths) + gutter * (n_cols - 1)
-    board_top = 1
-    if state.unread:
-        if max_y >= 34 and len(state.unread) >= 3:
-            mb_h = 6
-            mb_rows = 3
-        elif max_y >= 20:
-            mb_h = 5
-            mb_rows = 2
-        else:
-            mb_h = 3
-            mb_rows = 1
-    else:
-        mb_h = 3
-        mb_rows = 0
-    board_h = max(8, max_y - board_top - mb_h - 1)
-    board_bottom = board_top + board_h
-
-    x = board_x
-    for ci, (label, key, glyph) in enumerate(COL_META):
-        col_w = col_widths[ci]
-        items = state.columns[ci]
-        col_active = ci == state.col
-        col_border_attr = colors[key] if col_active else colors["dim"]
-        _draw_box(stdscr, board_top, x, board_h, col_w, col_border_attr)
-
-        # Column header inside top section
-        count_str = str(len(items))
-        left = f"{glyph} {label}"
-        inner = col_w - 4
-        pad = max(1, inner - len(left) - len(count_str))
-        _safe_addstr(stdscr, board_top + 1, x + 2, _clip(left, max(4, inner - len(count_str) - 1)), colors[key] | (curses.A_UNDERLINE if col_active else 0))
-        _safe_addstr(stdscr, board_top + 1, x + 2 + min(inner - len(count_str), len(left) + pad), count_str, colors["dim"])
-        _safe_addstr(stdscr, board_top + 2, x, "├" + "─" * (col_w - 2) + "┤", col_border_attr)
-
-        y = board_top + 3
-        card_w = col_w - 4
-        body_w = max(8, card_w - 4)
-        if not items:
-            _safe_addstr(stdscr, y + 1, x + 2, "no tasks".center(card_w), colors["dim"])
-            x += col_w + gutter
-            continue
-
-        title_cap = 3 if body_w >= 44 and max_y >= 28 else 2
-        layouts = [_card_layout(task, body_w, max_title_lines=title_cap) for task in items]
-        heights = [layout[2] for layout in layouts]
-        # Reserve 1 row at bottom inside the column for "+N more".
-        available_h = max(1, (board_bottom - 2) - y)
-        prev_start = state.col_scroll[ci] if ci < len(state.col_scroll) else 0
-        start, end = compute_visible_window(
-            heights,
-            available_h,
-            prev_start,
-            state.row if col_active else None,
-        )
-        if ci < len(state.col_scroll):
-            state.col_scroll[ci] = start
-
-        if start > 0:
-            above_tag = f" +{start} above "
-            if len(above_tag) < col_w - 4:
-                _safe_addstr(stdscr, board_top + 2, x + 2, above_tag, colors["dim"])
-
-        for ri in range(start, end):
-            task = items[ri]
-            title_lines, meta, card_h = layouts[ri]
-            selected = col_active and ri == state.row
-            edge_attr = colors["selected_border"] if selected else colors[key]
-            _draw_box(stdscr, y, x + 2, card_h, card_w, edge_attr)
-
-            marker = "▸ " if selected else ""
-            id_text = f"{marker}{task['id']}"
-            prio_text = f"P{task['priority']}"
-            gap = max(1, body_w - len(id_text) - len(prio_text))
-            _safe_addstr(
-                stdscr,
-                y + 1,
-                x + 4,
-                _clip(id_text, body_w - len(prio_text) - 1),
-                (colors["selected_border"] | curses.A_REVERSE) if selected else colors["header"],
-            )
-            _safe_addstr(
-                stdscr,
-                y + 1,
-                x + 4 + min(body_w - len(prio_text), len(id_text) + gap),
-                prio_text,
-                colors["alert"] if task["priority"] == 1 else colors["dim"],
-            )
-
-            for offset, ln in enumerate(title_lines):
-                _safe_addstr(
-                    stdscr,
-                    y + 2 + offset,
-                    x + 4,
-                    _clip(ln, body_w),
-                    curses.A_BOLD if selected else 0,
-                )
-            if meta:
-                _safe_addstr(
-                    stdscr,
-                    y + 2 + len(title_lines),
-                    x + 4,
-                    _clip(meta, body_w),
-                    colors["dim"],
-                )
-
-            hits.append((y, y + card_h - 1, x + 2, x + 2 + card_w - 1, ci, ri))
-            y += card_h + 1
-
-        if end < len(items):
-            _safe_addstr(
-                stdscr,
-                board_bottom - 2,
-                x + 2,
-                f"+{len(items) - end} more".center(card_w),
-                colors["dim"],
-            )
-        x += col_w + gutter
-
-    # Rounded mailbox drawer aligned flush with the 4-column grid.
-    mb_y = board_bottom
-    mb_attr = colors.get("mailbox_unread", colors["header"]) if state.unread else colors["dim"]
-    extra_unread = max(0, len(state.unread) - mb_rows)
-    more_tag = f" (+{extra_unread} more)" if extra_unread else ""
-    mb_title = (
-        f"MAILBOX ({len(state.unread)} unread{more_tag}) - [i] open  [m] send"
-        if state.unread
-        else "MAILBOX (empty) - [i] history  [m] send"
-    )
-    _draw_box(stdscr, mb_y, board_x, mb_h, total_board_w, mb_attr, title=mb_title, title_attr=mb_attr)
-    if state.unread and mb_rows >= 1:
-        for idx, m in enumerate(state.unread[:mb_rows]):
-            ref = f" ({m['task_id']})" if m.get("task_id") else ""
-            _safe_addstr(
-                stdscr,
-                mb_y + 1 + idx,
-                board_x + 2,
-                _clip(f"#{m['id']} [{m['kind']}] {m['sender']}->{m['recipient']}{ref}: {m['body']}", total_board_w - 4),
-                0,
-            )
-    else:
-        _safe_addstr(
-            stdscr,
-            mb_y + 1,
-            board_x + 2,
-            "No unread messages.",
-            colors["dim"],
-        )
-
+def _draw_board(stdscr, state: TuiState, colors: dict[str, int]):
+    height, width = stdscr.getmaxyx()
+    rows, hits = layout(state.columns, state.unread, state.counts, width - 1, height - 1,
+                        selected=(state.col, state.row), scroll=state.col_scroll, query=state.query)
+    for y, spans in enumerate(rows):
+        x = 0
+        for style, text in spans:
+            attr = colors.get(style, 0)
+            if style == "selected":
+                attr = colors["selected_border"] | curses.A_REVERSE
+            _safe_addstr(stdscr, y, x, text, attr)
+            x += cells(text)
     return hits
 
 
@@ -629,7 +263,10 @@ def _draw_detail(stdscr: curses.window, state: TuiState, colors: dict[str, int])
         _safe_addstr(stdscr, 2, 2, "No task selected. Press Esc or q to return.", colors["dim"])
         return
     try:
-        detail = state.store.task_detail(task["id"])
+        if task.get("source") == "archive":
+            detail = {**task, "status": "archived · read only", "messages": []}
+        else:
+            detail = state.store.task_detail(task["id"])
     except HandshkError as exc:
         _safe_addstr(stdscr, 2, 2, f"error: {exc}", colors["alert"])
         return
@@ -638,7 +275,7 @@ def _draw_detail(stdscr: curses.window, state: TuiState, colors: dict[str, int])
         stdscr,
         0,
         0,
-        f" {detail['id']}  [p{detail['priority']}]  {detail['status'].upper()}  (Esc/q back) ",
+        f" {detail['id']}  [p{detail.get('priority', '-')}]  {detail['status'].upper()}  (Esc/q back) ",
         colors["header"],
     )
     y = 2
@@ -686,7 +323,8 @@ def _draw_inbox(stdscr: curses.window, state: TuiState, colors: dict[str, int]) 
         _safe_addstr(stdscr, 2, 2, "Mailbox is empty.", colors["dim"])
         return
     y = 2
-    for idx, m in enumerate(state.all_messages):
+    start = max(0, state.inbox_row - max(1, max_y - 4) + 1)
+    for idx, m in enumerate(state.all_messages[start:], start):
         if y >= max_y - 2:
             break
         selected = idx == state.inbox_row
@@ -708,6 +346,9 @@ def _draw_inbox(stdscr: curses.window, state: TuiState, colors: dict[str, int]) 
 
 def _handle_action(stdscr: curses.window, state: TuiState, key: str) -> None:
     task = state.selected_task()
+    if task and task.get("source") == "archive" and key != "a" and state.view != "inbox":
+        state.set_flash("Archived tasks are read-only. Esc clears search.")
+        return
     if key == "a" and state.view == "inbox":
         msg = state.selected_message()
         if not msg:
@@ -750,7 +391,7 @@ def _handle_action(stdscr: curses.window, state: TuiState, key: str) -> None:
             recipient=to_agent,
             body=body,
             kind=kind,
-            task_id=task["id"] if task else None,
+            task_id=task["id"] if task and task.get("source") != "archive" else None,
         )
         state.refresh()
         state.set_flash(f"Sent #{msg['id']} [{msg['kind']}] -> {msg['recipient']}")
@@ -798,13 +439,120 @@ def _handle_action(stdscr: curses.window, state: TuiState, key: str) -> None:
         state.set_flash(f"{task['id']} now blocked by {blocker}")
 
 
+def _settings(win, state, colors):
+    auto, days = state.store.archive_settings()
+    win.timeout(-1)
+    try:
+        while True:
+            win.erase()
+            height, width = win.getmaxyx()
+            x = max(0, (width - 54) // 2)
+            y = max(0, (height - 10) // 2)
+            lines = [
+                "Archive settings", "",
+                f"[Space] Mode    {'Auto' if auto else 'Manual'}",
+                f"[d] Age         {days} days",
+                "Only completed tasks. Messages stay live.",
+                "Auto checks on launch, at most once per day.",
+                "", "[a] Archive eligible tasks now",
+                "[Enter] Save   [Esc] Cancel",
+            ]
+            for i, line in enumerate(lines):
+                _safe_addstr(win, y+i, x, line, colors["ready"] if i == 0 else 0)
+            win.refresh()
+            key = win.getch()
+            if key == 27 and not hasattr(curses, "BUTTON5_PRESSED"):
+                if _legacy_mouse(win) is not None:
+                    win.timeout(-1)
+                    continue
+            if key in (27, ord("q")):
+                return
+            if key in (10, 13, curses.KEY_ENTER):
+                state.store.set_archive_settings(auto, days)
+                state.set_flash("Archive settings saved. [s] Settings  [q] Quit")
+                return
+            if key in (32, curses.KEY_LEFT, curses.KEY_RIGHT):
+                auto = not auto
+            elif key == ord("d"):
+                value = _prompt(win, "Days (1-36500)")
+                win.timeout(-1)
+                if value and value.isdecimal() and len(value) <= 5 and 1 <= int(value) <= 36500:
+                    days = int(value)
+            elif key == ord("a"):
+                preview = state.store.archive(days, dry_run=True, tasks_only=True)
+                count = preview["archived_tasks"]
+                if not count:
+                    state.set_flash("No eligible completed tasks.")
+                    return
+                answer = _prompt(win, f"Archive {count} tasks? Type yes")
+                if answer == "yes":
+                    result = state.store.archive(days, tasks_only=True)
+                    state.refresh()
+                    state.set_flash(f"Archived {result['archived_tasks']} tasks. [/] Search")
+                return
+    finally:
+        win.timeout(1500)
+
+
+def _legacy_mouse(win):
+    """Decode SGR reports on macOS curses builds without BUTTON5_PRESSED."""
+    win.timeout(35)
+    try:
+        first = win.getch()
+        if first != ord("["):
+            if first >= 0:
+                curses.ungetch(first)
+            return None
+        if win.getch() != ord("<"):
+            return None
+        payload = ""
+        for _ in range(32):
+            key = win.getch()
+            if key in (ord("M"), ord("m")):
+                if key == ord("M"):
+                    button, x, y = map(int, payload.split(";"))
+                    return x - 1, y - 1, button
+                break
+            if key < 0 or chr(key) not in "0123456789;":
+                break
+            payload += chr(key)
+    except ValueError:
+        pass
+    finally:
+        win.timeout(1500)
+    return (-1, -1, -1)
+
+
 def _run_curses(stdscr: curses.window, store: Store) -> int:
-    curses.curs_set(0)
+    legacy = not hasattr(curses, "BUTTON5_PRESSED") and curses.tigetstr("kmous") == b"\x1b[M"
     curses.mousemask(curses.ALL_MOUSE_EVENTS)
+    if legacy:
+        sys.stdout.write("\033[?1006h")
+        sys.stdout.flush()
+    try:
+        return _event_loop(stdscr, store, legacy)
+    finally:
+        if legacy:
+            sys.stdout.write("\033[?1006l")
+            sys.stdout.flush()
+        curses.mousemask(0)
+
+
+def _event_loop(stdscr: curses.window, store: Store, legacy: bool) -> int:
+    curses.curs_set(0)
     stdscr.keypad(True)
+    if hasattr(curses, "set_escdelay"):
+        curses.set_escdelay(80)
     stdscr.timeout(1500)
     colors = _init_colors()
     state = TuiState(store=store)
+    try:
+        archived = store.auto_archive()
+        if archived:
+            state.refresh()
+            state.set_flash(f"Archived {archived} completed tasks. [/] Search  [s] Settings")
+    except (OSError, sqlite3.Error, ValueError, HandshkError) as exc:
+        state.set_flash(f"Auto archive failed: {exc}")
     hits: list[tuple[int, int, int, int, int, int]] = []
     dirty = True
 
@@ -821,7 +569,12 @@ def _run_curses(stdscr: curses.window, store: Store) -> int:
                 hits = []
                 _draw_inbox(stdscr, state, colors)
 
-            _safe_addstr(stdscr, max_y - 1, 0, f" {state.status_msg} ", colors["dim"])
+            footer = state.status_msg
+            if state.view == "board" and state.query and footer == HELP:
+                footer = f"[Esc] Clear  Results {len(state.columns[3])} · {state.query}  [A] Archive"
+            elif state.view != "board" and footer == HELP:
+                footer = "[Esc] Back  [q] Back"
+            _safe_addstr(stdscr, max_y - 1, 0, f" {footer} ", colors["dim"])
             stdscr.refresh()
             dirty = False
 
@@ -839,18 +592,37 @@ def _run_curses(stdscr: curses.window, store: Store) -> int:
             dirty = True
             continue
 
-        if ch == curses.KEY_MOUSE:
+        mouse = _legacy_mouse(stdscr) if legacy and ch == 27 else None
+        if ch == curses.KEY_MOUSE or mouse is not None:
+            if mouse is not None:
+                mx, my, button = mouse
+                wheel = {64: -1, 65: 1}.get(button, 0)
+                bstate = curses.BUTTON1_PRESSED if button == 0 else 0
+            else:
+                try:
+                    _, mx, my, _, bstate = curses.getmouse()
+                except curses.error:
+                    continue
+                wheel = int(bool(bstate & getattr(curses, "BUTTON5_PRESSED", 0))) - int(
+                    bool(bstate & curses.BUTTON4_PRESSED))
+            if state.view == "inbox" and wheel:
+                state.move_row(wheel)
+                dirty = True
             if state.view != "board":
                 continue
-            try:
-                _, mx, my, _, bstate = curses.getmouse()
-            except curses.error:
+            if wheel:
+                for _, _, x1, x2, ci, _ in hits:
+                    if x1 <= mx <= x2:
+                        state.move_col(ci - state.col)
+                        state.move_row(wheel)
+                        dirty = True
+                        break
                 continue
             if bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_DOUBLE_CLICKED):
                 for y1, y2, x1, x2, ci, ri in hits:
                     if y1 <= my <= y2 and x1 <= mx <= x2:
                         already = ci == state.col and ri == state.row
-                        state.col = ci
+                        state.move_col(ci - state.col)
                         state.row = ri
                         if already or (bstate & curses.BUTTON1_DOUBLE_CLICKED):
                             state.view = "detail"
@@ -861,15 +633,30 @@ def _run_curses(stdscr: curses.window, store: Store) -> int:
         if ch in (ord("q"), 27):
             if state.view != "board":
                 state.view = "board"
-                state.set_flash(
-                    "[arrows] move  [a] add  [c] claim  [d] close  [r] release  [b] block  [m] msg  [i] inbox  [Enter] open  [q] quit"
-                )
+                state.set_flash(HELP)
+                dirty = True
+                continue
+            if state.query and ch == 27:
+                state.search("")
                 dirty = True
                 continue
             return 0
 
         try:
-            if ch in (curses.KEY_RIGHT, ord("l")) and state.view == "board":
+            state.status_msg = HELP
+            if ch == ord("s") and state.view == "board":
+                _settings(stdscr, state, colors)
+                dirty = True
+            elif ch == ord("/") and state.view == "board":
+                query = _prompt(stdscr, "Done + archive", state.query)
+                if query is not None:
+                    state.search(query)
+                dirty = True
+            elif ch in (curses.KEY_NPAGE, curses.KEY_PPAGE) and state.view == "board":
+                step = max(1, sum(h[4] == state.col for h in hits))
+                state.move_row(step if ch == curses.KEY_NPAGE else -step)
+                dirty = True
+            elif ch in (curses.KEY_RIGHT, ord("l")) and state.view == "board":
                 state.move_col(1)
                 dirty = True
             elif ch in (curses.KEY_LEFT, ord("h")) and state.view == "board":
@@ -895,7 +682,7 @@ def _run_curses(stdscr: curses.window, store: Store) -> int:
             elif ch in (ord("a"), ord("c"), ord("r"), ord("d"), ord("x"), ord("b"), ord("m")):
                 _handle_action(stdscr, state, chr(ch))
                 dirty = True
-        except HandshkError as exc:
+        except (HandshkError, OSError, sqlite3.Error, ValueError) as exc:
             state.set_flash(f"error: {exc}")
             dirty = True
 
@@ -907,4 +694,9 @@ def run_tui(store: Store) -> int:
             "Interactive UI requires curses (unavailable in this Python build). "
             "Use 'handshk board' or install windows-curses on Windows."
         )
-    return curses.wrapper(_run_curses, store)
+    try:
+        return curses.wrapper(_run_curses, store)
+    except KeyboardInterrupt:
+        return 0
+    except curses.error as exc:
+        raise HandshkError(f"Terminal cannot open full-screen mode ({exc}). Use handshk board.") from exc

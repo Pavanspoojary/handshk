@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import Mock
+
+from handshk.board import cells, group_tasks, layout
+from handshk.tui import TuiState, _draw_board
 
 from handshk.tui import compute_column_widths
 from handshk.ui import Palette, _allocate_column_widths, format_board
@@ -64,6 +68,60 @@ class ResponsiveLayoutTests(unittest.TestCase):
         narrow = format_board(tasks, unread, counts, pal=pal, term_width=52)
         self.assertIn("✓ DONE (2)", narrow)
         self.assertNotIn("╭───", narrow.splitlines()[1])
+
+    def test_done_stays_vertical_and_fits_short_terminals(self) -> None:
+        tasks = [_make_task(f"hs-{n}", title="Archive " + "界" * 40) for n in range(14)]
+        counts = dict(open=0, ready=0, in_progress=0, done=14, unread=3)
+        messages = [dict(id=i, sender="a", recipient="b", kind="review", body="ok") for i in range(3)]
+        for width, height in ((205, 64), (108, 24), (80, 24)):
+            board = format_board(tasks, messages, counts, Palette(True), width, height)
+            self.assertGreater(board.count("hs-"), 0)
+            self.assertTrue(all(line.count("hs-") <= 1 for line in board.splitlines()))
+            self.assertIn("DONE", board)
+            self.assertIn("READY", board)
+            self.assertNotIn("no tasks", board)
+            self.assertIn("MAILBOX", board)
+            self.assertLessEqual(len(board.splitlines()), height - 2)
+            self.assertTrue(all(cells(line) <= width for line in board.splitlines()))
+            if width == 205:
+                self.assertEqual(board.splitlines()[1].count("╭"), 4)
+
+    def test_mixed_lanes_fit_and_keep_selection_visible(self) -> None:
+        tasks = [_make_task(f"hs-{n}", ("open", "blocked", "in_progress", "done")[n % 4],
+                            "表 é" * 20 + "\n") for n in range(48)]
+        counts = dict(open=24, ready=12, in_progress=12, done=12, unread=0)
+        cols = group_tasks(tasks)
+        scroll = [0] * 4
+        for width, height in ((205, 50), (99, 8), (80, 12), (32, 6), (12, 4), (155, 32)):
+            rows, hits = layout(cols, [], counts, width, height, selected=(2, 11), scroll=scroll)
+            self.assertLessEqual(len(rows), height)
+            self.assertTrue(all(sum(cells(text) for _, text in row) <= width for row in rows))
+            self.assertIn((2, 11), [h[-2:] for h in hits])
+            for top, bottom, left, right, ci, ri in hits:
+                self.assertTrue(0 <= top <= bottom < height)
+                self.assertTrue(0 <= left <= right < width)
+                self.assertIn(cols[ci][ri]["id"], "".join(text for line in rows[top:bottom+1] for _, text in line))
+
+    def test_navigation_reflows_on_resize(self) -> None:
+        store = Mock()
+        store.list_tasks.return_value = [_make_task(f"hs-{n}") for n in range(14)]
+        store.inbox.return_value = []
+        store.counts.return_value = dict(open=0, ready=0, in_progress=0, done=14, unread=0)
+        state = TuiState(store)
+        self.assertEqual(state.col, 3)
+        win = Mock()
+        win.getmaxyx.return_value = (48, 205)
+        _draw_board(win, state, {"selected_border": 0})
+        state.move_col(1)
+        self.assertEqual(state.col, 0)
+        state.move_col(-1)
+        state.move_row(5)
+        self.assertEqual(state.row, 5)
+        win.getmaxyx.return_value = (7, 35)
+        hits = _draw_board(win, state, {"selected_border": 0})
+        self.assertIn((3, 5), [h[-2:] for h in hits])
+        state.move_row(1)
+        self.assertEqual(state.row, 6)
 
     def test_static_allocator_matches_tui_allocator(self) -> None:
         for usable in (72, 108, 150, 180):

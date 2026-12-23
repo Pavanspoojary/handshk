@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import shutil
 import sys
-import textwrap
 from typing import Any
+
+from .board import compute_column_widths as _allocate_column_widths, group_tasks, layout
 
 _CODES = {
     "reset": "\033[0m",
@@ -227,228 +228,22 @@ def format_log(tasks: list[dict[str, Any]], pal: Palette) -> str:
     return "\n".join(lines)
 
 
-def _truncate(text: str, width: int) -> str:
-    if width <= 1:
-        return text[: max(0, width)]
-    if len(text) <= width:
-        return text
-    return text[: width - 1] + "~"
-
-
-def _progress_bar(done: int, total: int, width: int = 12) -> str:
-    if total <= 0:
-        return f"[{'░' * width}] 0%"
-    filled = round((done / total) * width)
-    filled = max(0, min(width, filled))
-    pct = round((done / total) * 100)
-    return f"[{'█' * filled}{'░' * (width - filled)}] {pct}%"
-
-
-def _board_columns(tasks: list[dict[str, Any]]) -> list[tuple[str, str, str, list[dict[str, Any]]]]:
-    ready: list[dict[str, Any]] = []
-    blocked: list[dict[str, Any]] = []
-    active: list[dict[str, Any]] = []
-    done: list[dict[str, Any]] = []
-    for t in tasks:
-        if t["status"] == "done":
-            done.append(t)
-        elif t["status"] == "in_progress":
-            active.append(t)
-        elif t.get("open_blockers"):
-            blocked.append(t)
-        else:
-            ready.append(t)
-    return [
-        ("READY", "open", "○", ready),
-        ("BLOCKED", "blocked", "◆", blocked),
-        ("IN PROGRESS", "in_progress", "●", active),
-        ("DONE", "done", "✓", done),
-    ]
-
-
-def _style_accent(text: str, style_key: str, pal: Palette) -> str:
-    if style_key == "done":
-        return pal._wrap(text, "green", "bold")
-    if style_key == "in_progress":
-        return pal._wrap(text, "magenta", "bold")
-    if style_key == "blocked":
-        return pal._wrap(text, "red", "bold")
-    if style_key == "open":
-        return pal._wrap(text, "cyan", "bold")
-    return pal.bold(text)
-
-
-def _card_box_lines(task: dict[str, Any], style_key: str, inner_w: int, pal: Palette) -> list[str]:
-    """Render one rounded card box sized to inner_w (including its own borders)."""
-    body_w = max(8, inner_w - 4)  # "| " + body + " |"
-    border_w = body_w + 2
-    prio_tag = f"P{task['priority']}"
-    id_part = task["id"]
-    gap = max(1, body_w - len(id_part) - len(prio_tag))
-    top_text = _truncate(f"{id_part}{' ' * gap}{prio_tag}", body_w)
-    top_styled = f"{pal.bold(id_part)}{' ' * gap}{pal.priority(task['priority'])}" if len(f"{id_part}{' ' * gap}{prio_tag}") <= body_w else pal.bold(top_text)
-
-    title_lines = textwrap.wrap(task["title"], width=body_w)[:2] or [""]
-    meta = ""
-    if task.get("owner") and task["status"] == "in_progress":
-        meta = f"@{task['owner']}"
-    elif task.get("open_blockers"):
-        meta = "wait: " + ",".join(task["open_blockers"])
-    elif task["status"] == "done" and task.get("commit_ref"):
-        meta = f"#{task['commit_ref']}"
-
-    edge_color = "magenta" if style_key == "in_progress" else ("red" if style_key == "blocked" else ("green" if style_key == "done" else ("cyan" if style_key == "open" else "dim")))
-    tl = pal._wrap("╭" + "─" * border_w + "╮", edge_color)
-    bl = pal._wrap("╰" + "─" * border_w + "╯", edge_color)
-    vl = pal._wrap("│", edge_color)
-
-    rows = [tl, f"{vl} {top_styled} {vl}"]
-    for ln in title_lines:
-        rows.append(f"{vl} {ln.ljust(body_w)} {vl}")
-    if meta:
-        rows.append(f"{vl} {pal.dim(_truncate(meta, body_w).ljust(body_w))} {vl}")
-    rows.append(bl)
-    return rows
-
-
-def _allocate_column_widths(usable: int, counts: list[int], gutter: int = 1) -> list[int]:
-    """Allocate board width proportionally so populated columns get extra room without stretching."""
-    n = len(counts)
-    if n == 0:
-        return []
-    avail = max(n, usable - gutter * (n - 1))
-    has_empty = any(c == 0 for c in counts)
-    has_filled = any(c > 0 for c in counts)
-    if not has_empty or not has_filled or avail < n * 21:
-        weights = [1.0] * n
-    else:
-        weights = [1.5 if c > 0 else 1.0 for c in counts]
-    total_w = sum(weights)
-    raw = [(w / total_w) * avail for w in weights]
-    widths = [max(1, int(x)) for x in raw]
-    diff = avail - sum(widths)
-    order = sorted(range(n), key=lambda i: raw[i] - int(raw[i]), reverse=True)
-    idx = 0
-    step = 1 if diff > 0 else -1
-    for _ in range(abs(diff)):
-        target = order[idx % n]
-        if step < 0 and widths[target] <= 1:
-            idx += 1
-            continue
-        widths[target] += step
-        idx += 1
-    return widths
-
-
 def format_board(
     tasks: list[dict[str, Any]],
     unread: list[dict[str, Any]],
     counts: dict[str, int],
     pal: Palette,
     term_width: int | None = None,
+    term_height: int | None = None,
 ) -> str:
-    """Render a responsive, rounded-card 4-column Kanban board sized to the terminal."""
-    width = term_width if term_width is not None else shutil.get_terminal_size((108, 24)).columns
-    cols = _board_columns(tasks)
-    total = counts.get("open", 0) + counts.get("in_progress", 0) + counts.get("done", 0)
-    bar_w = 12 if width >= 110 else (8 if width >= 72 else 6)
-    bar = _progress_bar(counts.get("done", 0), total, width=bar_w)
-    bar_styled = pal.ok(bar) if counts.get("done", 0) == total and total > 0 else pal.dim(bar)
-
-    stats = (
-        f"ready:{counts['ready']}  blocked:{max(0, counts['open'] - counts['ready'])}  "
-        f"active:{counts['in_progress']}  done:{counts['done']}  unread:{counts['unread']}"
-    )
-    out = [
-        f"{pal.bold('HANDSHK')}  {bar_styled}  {pal.dim(stats)}",
-    ]
-
-    # Stacked fallback for narrow terminals.
-    if width < 72:
-        for label, style_key, glyph, items in cols:
-            out.append("")
-            out.append(_style_accent(f"{glyph} {label} ({len(items)})", style_key, pal))
-            if not items:
-                out.append(pal.dim("  (empty)"))
-            else:
-                card_w = max(18, width - 2)
-                for t in items[:6]:
-                    for ln in _card_box_lines(t, style_key, card_w, pal):
-                        out.append(f"  {ln}")
-        box_w = max(24, width)
-    else:
-        n_cols = len(cols)
-        gutter = 1
-        sep = " " * gutter
-        usable = max(72, width)
-        col_widths = _allocate_column_widths(usable, [len(items) for _, _, _, items in cols], gutter=gutter)
-        box_w = sum(col_widths) + gutter * (n_cols - 1)
-
-        col_tops: list[str] = []
-        col_hdrs: list[str] = []
-        col_divs: list[str] = []
-        col_bots: list[str] = []
-        col_bodies: list[list[str]] = []
-        content_widths: list[int] = []
-
-        for idx, (label, style_key, glyph, items) in enumerate(cols):
-            col_w = col_widths[idx]
-            inner_w = col_w - 2
-            content_w = inner_w - 2
-            content_widths.append(content_w)
-            col_tops.append(pal.dim("╭" + "─" * inner_w + "╮"))
-            col_divs.append(pal.dim("├" + "─" * inner_w + "┤"))
-            col_bots.append(pal.dim("╰" + "─" * inner_w + "╯"))
-
-            count_str = str(len(items))
-            left = _truncate(f"{glyph} {label}", max(4, content_w - len(count_str) - 1))
-            pad = max(1, content_w - len(left) - len(count_str))
-            hdr_line = _style_accent(left, style_key, pal) + (" " * pad) + pal.dim(count_str)
-            col_hdrs.append(f"{pal.dim('│')} {hdr_line} {pal.dim('│')}")
-
-            body: list[str] = []
-            if not items:
-                body.append(pal.dim("no tasks".center(content_w)))
-            else:
-                for t_idx, t in enumerate(items[:5]):
-                    if t_idx > 0:
-                        body.append(" " * content_w)
-                    body.extend(_card_box_lines(t, style_key, content_w, pal))
-                if len(items) > 5:
-                    body.append(pal.dim(f"+{len(items) - 5} more".center(content_w)))
-            col_bodies.append(body)
-
-        max_rows = max(len(b) for b in col_bodies)
-        out.append(sep.join(col_tops))
-        out.append(sep.join(col_hdrs))
-        out.append(sep.join(col_divs))
-        pipe = pal.dim("│")
-        for r_idx in range(max_rows):
-            row_cells: list[str] = []
-            for c_idx in range(n_cols):
-                cw = content_widths[c_idx]
-                if r_idx < len(col_bodies[c_idx]):
-                    row_cells.append(f"{pipe} {col_bodies[c_idx][r_idx]} {pipe}")
-                else:
-                    row_cells.append(f"{pipe} {' ' * cw} {pipe}")
-            out.append(sep.join(row_cells))
-        out.append(sep.join(col_bots))
-
-    if unread:
-        inner_mb = box_w - 2
-        shown_unread = unread[:4]
-        extra = max(0, len(unread) - len(shown_unread))
-        mb_title = f" MAILBOX ({len(unread)} unread{f' +{extra} more' if extra else ''}) "
-        top_fill = max(1, inner_mb - len(mb_title) - 1)
-        out.append(pal.warn("╭─" + mb_title + "─" * top_fill + "╮"))
-        for m in shown_unread:
-            ref = f" ({m['task_id']})" if m.get("task_id") else ""
-            raw = f"#{m['id']} [{m['kind']}] {m['sender']}->{m['recipient']}{ref}: {m['body']}"
-            clipped = _truncate(raw, inner_mb - 2)
-            pad = " " * max(0, inner_mb - 2 - len(clipped))
-            out.append(f"{pal.warn('│')} {clipped}{pad} {pal.warn('│')}")
-        out.append(pal.warn("╰" + "─" * inner_mb + "╯"))
-
-    if pal.enabled:
-        out.append(pal.dim("keys: handshk ui (interactive)  |  handshk add  |  handshk show <id>  |  handshk doctor"))
-    return "\n".join(out)
+    size = shutil.get_terminal_size((108, 24))
+    width = size.columns if term_width is None else term_width
+    height = size.lines if term_height is None else term_height
+    rows, _ = layout(group_tasks(tasks), unread, counts, width, height - 2)
+    styles = {
+        "header": ("bold",), "ready": ("cyan", "bold"), "blocked": ("red", "bold"),
+        "in_progress": ("magenta", "bold"), "done": ("green", "bold"),
+        "dim": ("dim",), "alert": ("red",), "mailbox_unread": ("yellow", "bold"),
+    }
+    return "\n".join("".join(pal._wrap(text, *styles.get(style, ())) for style, text in row)
+                     for row in rows)

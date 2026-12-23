@@ -930,10 +930,16 @@ assert cli_main(["add", "No curses task", "--json"]) == 0
 assert cli_main(["ready", "--json"]) == 0
 assert cli_main(["board", "--width", "80"]) == 0
 
-# ui/tui give clean error without traceback (even when TTY is simulated)
+# Bare interactive entry reports missing curses. Retired commands are invalid.
 with mock.patch.object(sys.stdin, "isatty", return_value=True), mock.patch.object(sys.stdout, "isatty", return_value=True):
-    assert cli_main(["ui"]) == 1
-    assert cli_main(["tui"]) == 1
+    assert cli_main([]) == 1
+    for command in ("ui", "tui"):
+        try:
+            cli_main([command])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError(command)
 
 # MCP initializes cleanly without curses
 from handshk.mcp_server import handle_request
