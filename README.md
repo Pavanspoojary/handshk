@@ -134,11 +134,14 @@ such as `4–9/140` shows your place. Resizing keeps the selected task visible.
 
 | Input | Action |
 |---|---|
-| `Arrows` / `h j k l` / Click | Move across columns, scroll cards, or navigate mailbox |
+| Click a lane header or tab | Focus that lane |
+| `Arrows` / `h j k l` | Move across columns, scroll cards, or navigate mailbox |
 | Wheel / Page Up / Page Down | Move within the hovered or focused lane |
 | `/` | Search Done and the archive by title, ID or commit. Esc clears the filter. |
 | `s` | Open archive settings |
-| `Enter` / Double-click | Open task detail and message thread |
+| `Enter` / Single click | Open a task or mailbox message |
+| Click a message preview | Read the full message. Only **Mark read** acknowledges it. |
+| `f` / View files | Browse file paths from task details |
 | `a` | Add task *(in Mailbox: ack selected message only)* |
 | `c` / `r` | Claim selected task / release back to `READY` |
 | `d` / `x` | Close task with summary (unblocks dependents) |
@@ -146,6 +149,12 @@ such as `4–9/140` shows your place. Resizing keeps the selected task visible.
 | `m` / `i` | Send message / toggle Mailbox history |
 | `g` / `R` | Force refresh |
 | `q` / `Esc` | Go back / quit |
+
+Click footer actions directly. On narrow screens, **More** cycles through
+the remaining actions. Click the right scrollbar to jump within a lane.
+Use **Back** to return to your place. Type into prompts, then click **OK**
+or **Cancel**. Archive settings support clicks too. Manual archiving
+still requires typing `yes`.
 
 On supported terminals the board uses the alternate screen and captures
 wheel events. Quit to restore your shell. Terminal settings and modifier
