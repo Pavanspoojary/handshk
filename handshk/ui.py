@@ -90,6 +90,14 @@ def format_message_line(msg: dict[str, Any], pal: Palette, indent: str = "  ") -
     return f"{indent}{header}: {msg['body']}"
 
 
+def format_decision_line(dec: dict[str, Any], pal: Palette, indent: str = "  ") -> str:
+    ref = f" ({dec['task_id']})" if dec.get("task_id") else ""
+    sha = f" {pal.dim('[' + dec['commit_ref'] + ']')}" if dec.get("commit_ref") else ""
+    src = f" {pal.dim('[' + dec['source'] + ']')}" if dec.get("source") else ""
+    rat = str(dec.get("rationale", "")).replace("\n", " ")[:120]
+    return f"{indent}d#{dec['id']}{src}{sha}{ref}: {dec['title']} -- {pal.dim(rat)}"
+
+
 def format_review_line(rev: dict[str, Any], pal: Palette, indent: str = "  ") -> str:
     status_tag = f"[{rev['status']}]"
     styled = pal.warn(status_tag) if rev["status"] == "pending" else pal.ok(status_tag)
@@ -144,6 +152,31 @@ def format_prime(brief: dict[str, Any], diff: str, pal: Palette) -> str:
             sha = f" {pal.dim('[' + t['commit_ref'] + ']')}" if t.get("commit_ref") else ""
             body = t["summary"].replace("\n", " ")[:140]
             lines.append(f"  {pal.bold(t['id'])}{sha}: {t['title']} -- {body}")
+    if brief.get("decisions"):
+        lines.append(pal.bold("DECISIONS:"))
+        lines.extend(format_decision_line(d, pal) for d in brief["decisions"])
+    resume = brief.get("resume_context")
+    if resume:
+        chg = resume.get("changes_since")
+        if chg:
+            if chg["exists"]:
+                files_txt = ", ".join(chg["files"]) if chg["files"] else "no file changes"
+                lines.append(
+                    f"{pal.bold('SINCE')} {pal.dim(chg['base'] + '..' + (chg['current'] or 'HEAD'))}: {files_txt}"
+                )
+            else:
+                lines.append(
+                    f"{pal.warn('MISSING REVISION:')} {chg['base']} not found in git history"
+                )
+        if resume.get("missing_evidence"):
+            parts = [f"{e['id']}({','.join(e['reasons'])})" for e in resume["missing_evidence"]]
+            lines.append(f"{pal.warn('MISSING EVIDENCE:')} {', '.join(parts)}")
+        if resume.get("past_fixes"):
+            lines.append(pal.bold("PAST FIXES:"))
+            for fx in resume["past_fixes"]:
+                src = f" {pal.dim('[' + fx['source'] + ']')}"
+                sha = f" {pal.dim('[' + fx['commit_ref'] + ']')}" if fx.get("commit_ref") else ""
+                lines.append(f"  {pal.bold(fx['id'])}{src}{sha}: {fx['title']} -- {fx['summary']}")
     if diff:
         lines.append(pal.bold("DIFF:"))
         for line in diff.splitlines():
