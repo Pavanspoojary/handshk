@@ -12,14 +12,24 @@ from typing import Any
 from . import __version__
 from .git_ctx import diff_summary, head_short
 from .mcp_server import serve as serve_mcp
-from .store import HandshkError, Store, VALID_MSG_KINDS, VALID_STATUSES, find_root
+from .store import (
+    DEFAULT_STALE_HOURS,
+    HandshkError,
+    Store,
+    VALID_MSG_KINDS,
+    VALID_REVIEW_OUTCOMES,
+    VALID_STATUSES,
+    find_root,
+)
 from .updater import maybe_auto_update
 from .ui import (
     Palette,
     format_board,
+    format_handoff_line,
     format_log,
     format_message_line,
     format_prime,
+    format_review_line,
     format_task_detail,
     format_task_line,
 )
@@ -314,7 +324,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_close.add_argument("--files", default="", help="Comma-separated modified files")
     p_close.add_argument("--commit", dest="commit_ref", default="", help="Commit SHA (auto if omitted)")
     p_close.add_argument("--as", dest="agent", default=None, help="Verify task is owned by this agent")
+    p_close.add_argument("--review-by", dest="review_by", default=None, help="Route closed task to reviewer")
     p_close.add_argument("--json", action="store_true")
+
+    p_review = sub.add_parser("review", help="Request, list, or resolve explicit task reviews")
+    p_review.add_argument("task_id", nargs="?", default=None, help="Task ID to route for review")
+    p_review.add_argument("--to", dest="reviewer", default=None, help="Reviewer agent name")
+    p_review.add_argument("--from", dest="requester", default=None, help="Requester agent name")
+    p_review.add_argument("--resolve", dest="resolve_id", type=int, default=None, help="Review ID to resolve")
+    p_review.add_argument("--as", dest="agent", default=None, help="Acting reviewer for --resolve or filter")
+    p_review.add_argument("--outcome", choices=VALID_REVIEW_OUTCOMES, default=None)
+    p_review.add_argument("--note", default="", help="Optional review note")
+    p_review.add_argument("--limit", type=int, default=10)
+    p_review.add_argument("--json", action="store_true")
+
+    p_handoffs = sub.add_parser("handoffs", help="Inspect handoff lifecycle stages and stale items")
+    p_handoffs.add_argument("--for", dest="recipient", default=None)
+    p_handoffs.add_argument("--stale-hours", type=float, default=DEFAULT_STALE_HOURS)
+    p_handoffs.add_argument("--all", dest="include_completed", action="store_true")
+    p_handoffs.add_argument("--limit", type=int, default=20)
+    p_handoffs.add_argument("--json", action="store_true")
 
     p_send = sub.add_parser("send", help="Send a short handoff or question to another agent")
     p_send.add_argument("body")
@@ -342,6 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prime = sub.add_parser("prime", help="Print compact project briefing for a new chat")
     p_prime.add_argument("--for", dest="agent", default=None)
     p_prime.add_argument("--limit", type=int, default=3)
+    p_prime.add_argument("--stale-hours", type=float, default=DEFAULT_STALE_HOURS)
     p_prime.add_argument("--diff", action="store_true", help="Include bounded git diff --stat")
     p_prime.add_argument("--json", action="store_true")
 
@@ -606,6 +636,7 @@ def main(argv: list[str] | None = None) -> int:
                     files=_split_csv(args.files),
                     commit_ref=commit_ref,
                     agent=args.agent,
+                    review_by=args.review_by,
                 )
                 if args.json:
                     _print_json(task)
@@ -615,7 +646,65 @@ def main(argv: list[str] | None = None) -> int:
                         if task["unblocked"]
                         else ""
                     )
-                    print(f"{pal.ok('Closed')} {pal.bold(task['id'])}{unblocked}")
+                    rev_note = (
+                        f" | review #{task['review']['id']} -> {task['review']['reviewer']}"
+                        if task.get("review")
+                        else ""
+                    )
+                    print(f"{pal.ok('Closed')} {pal.bold(task['id'])}{unblocked}{rev_note}")
+                return 0
+
+            if args.command == "review":
+                if args.resolve_id is not None:
+                    if not args.agent or not args.outcome:
+                        raise HandshkError("--resolve requires --as <reviewer> and --outcome.")
+                    rev = store.resolve_review(
+                        review_id=args.resolve_id,
+                        reviewer=args.agent,
+                        outcome=args.outcome,
+                        note=args.note,
+                    )
+                    if args.json:
+                        _print_json(rev)
+                    else:
+                        print(format_review_line(rev, pal, indent=""))
+                    return 0
+                if args.task_id:
+                    if not args.reviewer or not args.requester:
+                        raise HandshkError("Requesting review requires --to <reviewer> and --from <requester>.")
+                    rev = store.request_review(
+                        task_id=args.task_id,
+                        reviewer=args.reviewer,
+                        requester=args.requester,
+                        note=args.note,
+                    )
+                    if args.json:
+                        _print_json(rev)
+                    else:
+                        print(format_review_line(rev, pal, indent=""))
+                    return 0
+                revs = store.pending_reviews(reviewer=args.agent or args.reviewer, limit=args.limit)
+                if args.json:
+                    _print_json(revs)
+                elif not revs:
+                    print("No pending reviews.")
+                else:
+                    print("\n".join(format_review_line(r, pal, indent="") for r in revs))
+                return 0
+
+            if args.command == "handoffs":
+                items = store.handoff_status(
+                    recipient=args.recipient,
+                    stale_hours=args.stale_hours,
+                    limit=args.limit,
+                    include_completed=args.include_completed,
+                )
+                if args.json:
+                    _print_json(items)
+                elif not items:
+                    print("No matching handoffs.")
+                else:
+                    print("\n".join(format_handoff_line(h, pal, indent="") for h in items))
                 return 0
 
             if args.command == "send":
@@ -669,7 +758,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if args.command == "prime":
-                brief = store.prime(agent=args.agent, limit=args.limit)
+                brief = store.prime(
+                    agent=args.agent,
+                    limit=args.limit,
+                    stale_hours=args.stale_hours,
+                )
                 diff = diff_summary(store.root) if args.diff else ""
                 if diff:
                     brief["diff_stat"] = diff
