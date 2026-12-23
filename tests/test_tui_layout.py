@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import Mock
 
-from handshk.board import cells, group_tasks, layout
+from handshk.board import cells, group_tasks, layout, layout_with_lanes
 from handshk.tui import TuiState, _draw_board
 
 from handshk.tui import compute_column_widths
@@ -118,10 +118,75 @@ class ResponsiveLayoutTests(unittest.TestCase):
         state.move_row(5)
         self.assertEqual(state.row, 5)
         win.getmaxyx.return_value = (7, 35)
-        hits = _draw_board(win, state, {"selected_border": 0})
+        hits, _ = _draw_board(win, state, {"selected_border": 0})
         self.assertIn((3, 5), [h[-2:] for h in hits])
         state.move_row(1)
         self.assertEqual(state.row, 6)
+
+    def test_layout_with_lanes_covers_all_columns_and_scrollbar(self) -> None:
+        tasks = [
+            _make_task(f"hs-{n}", ("open", "blocked", "in_progress", "done")[n % 4])
+            for n in range(40)
+        ]
+        counts = dict(open=20, ready=10, in_progress=10, done=10, unread=0)
+        cols = group_tasks(tasks)
+        scroll = [0, 0, 0, 0]
+        rows, _, lanes = layout_with_lanes(cols, [], counts, 140, 24, selected=(0, 0), scroll=scroll)
+        self.assertEqual([ln[4] for ln in lanes], [0, 1, 2, 3])
+        for y1, y2, x1, x2, _ in lanes:
+            self.assertTrue(0 <= y1 <= y2 < 24)
+            self.assertTrue(0 <= x1 <= x2 < 140)
+        # Overflowing columns render scrollbar thumb on their right border.
+        rendered = "\n".join("".join(t for _, t in row) for row in rows)
+        self.assertIn("┃", rendered)
+
+        # When all cards fit, no scrollbar thumb is rendered.
+        small = [_make_task("hs-1", "open")]
+        s_rows, _, s_lanes = layout_with_lanes(
+            group_tasks(small), [], dict(open=1, ready=1, in_progress=0, done=0, unread=0),
+            140, 24, selected=(0, 0), scroll=[0, 0, 0, 0],
+        )
+        self.assertEqual([ln[4] for ln in s_lanes], [0, 1, 2, 3])
+        s_rendered = "\n".join("".join(t for _, t in row) for row in s_rows)
+        self.assertNotIn("┃", s_rendered)
+
+    def test_independent_scroll_col_and_follow_selection(self) -> None:
+        tasks = [
+            _make_task(f"hs-{n}", ("open", "blocked", "in_progress", "done")[n % 4])
+            for n in range(48)
+        ]
+        store = Mock()
+        store.list_tasks.return_value = tasks
+        store.inbox.return_value = []
+        store.counts.return_value = dict(open=24, ready=12, in_progress=12, done=12, unread=0)
+        state = TuiState(store)
+        state.col = 0
+        state.row = 0
+
+        # Scrolling up at top is a clamped no-op.
+        self.assertFalse(state.scroll_col(0, -1))
+        self.assertEqual(state.col_scroll[0], 0)
+
+        # Scroll column 3 independently without changing active column or row.
+        self.assertTrue(state.scroll_col(3, 4))
+        self.assertEqual(state.col, 0)
+        self.assertEqual(state.row, 0)
+        self.assertEqual(state.col_scroll[3], 4)
+        self.assertFalse(state.follow_selection)
+
+        # Viewport stays at scroll=4 when follow_selection=False even on active column.
+        state.scroll_col(0, 3)
+        self.assertEqual(state.col_scroll[0], 3)
+        layout_with_lanes(
+            state.columns, [], state.counts, 140, 20,
+            selected=(state.col, state.row), scroll=state.col_scroll,
+            follow_selection=state.follow_selection,
+        )
+        self.assertEqual(state.col_scroll[0], 3)
+
+        # Keyboard navigation re-enables follow_selection.
+        state.move_row(1)
+        self.assertTrue(state.follow_selection)
 
     def test_static_allocator_matches_tui_allocator(self) -> None:
         for usable in (72, 108, 150, 180):
