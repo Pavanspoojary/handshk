@@ -75,7 +75,7 @@ Both agents read and write the same project-local `.handshk/state.db` — no dae
 
 ```mermaid
 flowchart LR
-    U["You (handshk ui)"] <--> DB[(".handshk/state.db")]
+    U["You (handshk)"] <--> DB[(".handshk/state.db")]
     P["Planner (e.g. Codex)"] -->|"add / block / review"| DB
     B["Builder (e.g. Antigravity)"] -->|"prime / claim / close"| DB
 ```
@@ -101,21 +101,24 @@ Closing `hs-1` automatically unlocks `hs-2`. Blocked tasks cannot be claimed or 
 
 ## Live Board Preview
 
-Run `handshk` for a static TTY-aware board, or `handshk ui` for live interactive control (auto-refreshes every 1.5s).
+Run `handshk` in an initialized project to open the full-screen board.
+Use `handshk board` for a snapshot. Piping or redirecting the bare command
+also prints a snapshot. Replace old `handshk ui` and `handshk tui` invocations
+with `handshk`.
+
+Wide windows keep all four lanes visible, including empty ones. Narrow
+windows show four tabs and one focused lane. The mailbox and controls stay
+at the bottom. The snapshot below shows a small project.
 
 ```text
-HANDSHK  [██░░░░░░░░] 20%  ready:1  blocked:1  active:1  done:1  unread:1
-╭───────────────────────╮ ╭───────────────────────╮ ╭───────────────────────╮ ╭───────────────────────╮
-│ ○ READY             1 │ │ ◆ BLOCKED           1 │ │ ● IN PROGRESS       1 │ │ ✓ DONE              1 │
-├───────────────────────┤ ├───────────────────────┤ ├───────────────────────┤ ├───────────────────────┤
-│ ╭───────────────────╮ │ │ ╭───────────────────╮ │ │ ╭───────────────────╮ │ │ ╭───────────────────╮ │
-│ │ hs-3           p3 │ │ │ │ hs-2           p2 │ │ │ │ hs-1           p1 │ │ │ │ hs-4           p1 │ │
-│ │ Ship board theme  │ │ │ │ Document MCP      │ │ │ │ Add MCP tests     │ │ │ │ Add npm package   │ │
-│ ╰───────────────────╯ │ │ │ wait: hs-1        │ │ │ │ @antigravity      │ │ │ │ #b274dab          │ │
-│                       │ │ ╰───────────────────╯ │ │ ╰───────────────────╯ │ │ ╰───────────────────╯ │
+HANDSHK  [██░░░░░░░░] 25%  1/4 done                                                            1 unread
+╭─ ○ READY (1) ─────────╮ ╭─ ◆ BLOCKED (1) ───────╮ ╭─ ● IN PROGRESS (1) ───╮ ╭─ ✓ DONE (1) ──────────╮
+│ hs-3               p2 │ │ hs-2  wait hs-1    p2 │ │ hs-1  @antigravity p1 │ │ hs-4  #b274dab     p2 │
+│ Ship board theme      │ │ Document MCP          │ │ Add MCP tests         │ │ Add npm package       │
+│                       │ │                       │ │                       │ │                       │
 ╰───────────────────────╯ ╰───────────────────────╯ ╰───────────────────────╯ ╰───────────────────────╯
-╭─ MAILBOX (1 unread) ────────────────────────────────────────────────────────────────────────────────╮
-│ #1 [review] codex->antigravity (hs-1): Check edge case when blocker is deleted before close.        │
+╭─ MAILBOX (1 unread)  [i] Open ──────────────────────────────────────────────────────────────────────╮
+│ #1 codex → antigravity hs-1 · review  Check the blocker edge case before closing.                   │
 ╰─────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -125,11 +128,16 @@ HANDSHK  [██░░░░░░░░] 20%  ready:1  blocked:1  active:1  don
 
 ## Interactive UI
 
-`handshk ui` *(alias: `tui`)* is a zero-dependency `curses` board with keyboard and mouse support. Overflowed columns scroll one card at a time as the cursor moves (`+N above` / `+N more`).
+The board checks for changes every 1.5 seconds. Each lane remembers its
+position. Done loads more completions as you scroll, newest first. A range
+such as `4–9/140` shows your place. Resizing keeps the selected task visible.
 
 | Input | Action |
 |---|---|
 | `Arrows` / `h j k l` / Click | Move across columns, scroll cards, or navigate mailbox |
+| Wheel / Page Up / Page Down | Move within the hovered or focused lane |
+| `/` | Search Done and the archive by title, ID or commit. Esc clears the filter. |
+| `s` | Open archive settings |
 | `Enter` / Double-click | Open task detail and message thread |
 | `a` | Add task *(in Mailbox: ack selected message only)* |
 | `c` / `r` | Claim selected task / release back to `READY` |
@@ -139,7 +147,23 @@ HANDSHK  [██░░░░░░░░] 20%  ready:1  blocked:1  active:1  don
 | `g` / `R` | Force refresh |
 | `q` / `Esc` | Go back / quit |
 
-`curses` loads lazily only for `ui`/`tui`, so headless CLI commands and MCP work on Python builds without `curses`.
+On supported terminals the board uses the alternate screen and captures
+wheel events. Quit to restore your shell. Terminal settings and modifier
+keys can still expose shell scrollback. Handshk never clears shell history.
+
+### Archive settings
+
+Press `s`, then Space to switch between Manual (default) and Auto. Press
+`d` to change the minimum age in days (default 30). Enter saves for the
+shared board. Esc cancels. Press `a` to preview a manual run and type
+`yes` to confirm it. Auto checks on interactive launch at most once per
+24 hours, with no background process.
+
+Both settings actions archive only completed tasks. They leave all mail
+live and skip tasks with unread mail or pending reviews. Search results
+marked ARCHIVE or [A] open read-only. The separate `handshk archive`
+maintenance command retains its existing behavior of including old read
+mail. Use `--dry-run` to inspect its counts first.
 
 ---
 
@@ -164,10 +188,9 @@ Every command supports `--json`. Colors disable automatically when piped, with `
 
 | Command | Purpose |
 |---|---|
-| `handshk` / `handshake` | Render Kanban board (or setup hint if uninitialized) |
+| `handshk` / `handshake` | Open full-screen Kanban in a terminal, print a snapshot in pipes, or show setup instructions |
 | `handshk dashboard [paths...] [--watch]` | Monitor owners, blockers, file overlaps and unread reviews across local boards |
-| `handshk board [--width <cols>]` | Static 4-column board (stacks cleanly below 72 cols) |
-| `handshk ui` *(alias: `tui`)* | Interactive Kanban TUI with per-column scrolling |
+| `handshk board [--width <cols>]` | Responsive snapshot sized to the terminal |
 | `handshk show <id>` | Full task record, blockers, dependents, and messages |
 | `handshk list [--status] [--limit]` | Filter tasks (`open`, `in_progress`, `blocked`, `done`) |
 | `handshk log [--limit]` | Recent closed task summaries |
@@ -202,14 +225,16 @@ Malformed JSON, non-object requests, invalid params, and bad tool arguments retu
 
 ## Compatibility
 
-No SQLite schema migration is required; existing `.handshk/state.db` files remain compatible across upgrades.
+Handshk adds an `archived_refs` table and a `live_tasks` view automatically.
+Archived tasks referenced by messages, decisions, dependencies or reviews
+remain in SQLite to preserve links. Live board queries exclude them.
 
-- **Scoped acknowledgments:** `inbox --ack` and `handshk_inbox(ack=true)` require `recipient` (`--for`) or explicit `message_ids` (`--ids`). In `handshk ui`, `a` inside Mailbox acknowledges only the selected message.
+- **Scoped acknowledgments:** `inbox --ack` and `handshk_inbox(ack=true)` require `recipient` (`--for`) or explicit `message_ids` (`--ids`). In the interactive board, `a` inside Mailbox acknowledges only the selected message.
 - **Guarded closures:** `close` rejects tasks with open blockers or tasks already marked `done`, preserving the first summary, files, and commit SHA.
 - **Crash-safe archival:** `.handshk/archive.jsonl` writes via temp file + `fsync` + atomic replace with `(type, id)` deduplication on retry. Closed tasks with unread mail stay in the DB to preserve `task_id` context.
 - **Safe installers:** `setup`, `postinstall.js`, and `install.sh` only replace symlinks pointing to the managed HANDSHK target; unrelated files, directories, and symlinks are skipped and reported.
-- **Headless Python:** `curses` imports lazily only for `ui`/`tui`.
-- **Rollback:** Pin an earlier commit or package (`npm install -g handshk@0.1.2`); no database downgrade is needed.
+- **Headless Python:** `curses` loads only for the interactive board.
+- **Rollback.** Switch to Manual before downgrading. Older clients may display archived references as live tasks. Back up the database and archive together before downgrading and avoid running older archive commands on the upgraded board.
 
 ---
 
@@ -219,6 +244,7 @@ No SQLite schema migration is required; existing `.handshk/state.db` files remai
 handshk/
   store.py        # SQLite (WAL) task graph, BEGIN IMMEDIATE transactions, FTS5/LIKE, archive
   git_ctx.py      # Bounded staged, unstaged, and untracked git diff summary
+  board.py        # Shared vertical lane layout and terminal cell sizing
   ui.py           # TTY-aware static Kanban board and compact formatters
   tui.py          # Lazy-loaded curses Kanban TUI with per-column scrolling
   cli.py          # Argument parser, doctor, and conflict-safe setup
