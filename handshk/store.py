@@ -18,6 +18,8 @@ DB_DIR = ".handshk"
 DB_NAME = "state.db"
 VALID_STATUSES = ("open", "in_progress", "blocked", "done")
 VALID_MSG_KINDS = ("handoff", "question", "review", "note")
+VALID_REVIEW_OUTCOMES = ("approved", "changes_requested")
+DEFAULT_STALE_HOURS = 24.0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -65,6 +67,24 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, priority);
 CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient, read_at);
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id);
+
+CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    requester TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'approved', 'changes_requested')),
+    note TEXT NOT NULL DEFAULT '',
+    message_id INTEGER,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reviews_reviewer_status ON reviews(reviewer, status);
+CREATE INDEX IF NOT EXISTS idx_reviews_task ON reviews(task_id);
 """
 
 FTS_SCHEMA = """
@@ -180,6 +200,28 @@ class Store:
                 branch TEXT NOT NULL, start_commit TEXT NOT NULL
             )
         """)
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                requester TEXT NOT NULL,
+                reviewer TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'approved', 'changes_requested')),
+                note TEXT NOT NULL DEFAULT '',
+                message_id INTEGER,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT,
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+                FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE SET NULL
+            )
+        """)
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_reviews_reviewer_status ON reviews(reviewer, status)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_reviews_task ON reviews(task_id)"
+        )
         self._ensure_indexes_and_fts()
 
     @contextmanager
@@ -839,11 +881,13 @@ class Store:
         files: list[str] | None = None,
         commit_ref: str = "",
         agent: str | None = None,
+        review_by: str | None = None,
     ) -> dict[str, Any]:
         summary = summary.strip()
         if not summary:
             raise HandshkError("Closing summary is required to preserve compact memory.")
         clean_agent = agent.strip() if agent else None
+        clean_reviewer = review_by.strip() if review_by else None
         clean_files = ",".join(f.strip() for f in (files or []) if f.strip())
         now = _now()
         with self._write_tx():
@@ -890,7 +934,256 @@ class Store:
             ]
             result = self.get_task(task_id)
             result["unblocked"] = unblocked
+            if clean_reviewer:
+                requester = clean_agent or task["owner"] or "agent"
+                rev = self._create_review_row(
+                    task_id=task_id,
+                    requester=requester,
+                    reviewer=clean_reviewer,
+                    note=f"Closed {task_id}: {summary}",
+                )
+                result["review"] = rev
             return result
+
+    def _create_review_row(
+        self,
+        task_id: str,
+        requester: str,
+        reviewer: str,
+        note: str,
+    ) -> dict[str, Any]:
+        """Insert a pending review and matching review message inside an active tx."""
+        now = _now()
+        body = note.strip() or f"Review requested for {task_id}"
+        cur_m = self._conn.execute(
+            """
+            INSERT INTO messages (task_id, sender, recipient, kind, body, created_at)
+            VALUES (?, ?, ?, 'review', ?, ?)
+            """,
+            (task_id, requester, reviewer, body, now),
+        )
+        msg_id = cur_m.lastrowid
+        cur_r = self._conn.execute(
+            """
+            INSERT INTO reviews (task_id, requester, reviewer, status, note, message_id, created_at)
+            VALUES (?, ?, ?, 'pending', ?, ?, ?)
+            """,
+            (task_id, requester, reviewer, body, msg_id, now),
+        )
+        row = self._conn.execute(
+            """
+            SELECT r.*, t.title AS task_title, t.status AS task_status
+            FROM reviews r JOIN tasks t ON t.id = r.task_id
+            WHERE r.id = ?
+            """,
+            (cur_r.lastrowid,),
+        ).fetchone()
+        return dict(row)
+
+    def request_review(
+        self,
+        task_id: str,
+        reviewer: str,
+        requester: str,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Route a task (in_progress or done) for explicit review by another agent."""
+        clean_reviewer = reviewer.strip()
+        clean_requester = requester.strip()
+        if not clean_reviewer or not clean_requester:
+            raise HandshkError("Both reviewer and requester are required.")
+        with self._write_tx():
+            self.get_task(task_id)
+            return self._create_review_row(
+                task_id=task_id,
+                requester=clean_requester,
+                reviewer=clean_reviewer,
+                note=note,
+            )
+
+    def resolve_review(
+        self,
+        review_id: int,
+        reviewer: str,
+        outcome: str,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Resolve a pending review with an explicit outcome and notify the requester."""
+        clean_reviewer = reviewer.strip()
+        clean_outcome = outcome.strip()
+        if not clean_reviewer:
+            raise HandshkError("Reviewer name is required.")
+        if clean_outcome not in VALID_REVIEW_OUTCOMES:
+            raise HandshkError(
+                f"Invalid review outcome: {clean_outcome}. Use one of {VALID_REVIEW_OUTCOMES}."
+            )
+        now = _now()
+        with self._write_tx():
+            existing = self._conn.execute(
+                "SELECT * FROM reviews WHERE id = ?", (review_id,)
+            ).fetchone()
+            if not existing:
+                raise HandshkError(f"Review not found: #{review_id}")
+            if existing["status"] != "pending":
+                raise HandshkError(
+                    f"Review #{review_id} is already resolved ({existing['status']})."
+                )
+            if existing["reviewer"] != clean_reviewer:
+                raise HandshkError(
+                    f"Review #{review_id} is assigned to {existing['reviewer']}, not {clean_reviewer}."
+                )
+            final_note = note.strip() or existing["note"]
+            self._conn.execute(
+                """
+                UPDATE reviews
+                SET status = ?, note = ?, resolved_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (clean_outcome, final_note, now, review_id),
+            )
+            msg_body = f"[{clean_outcome}] review #{review_id} ({existing['task_id']}): {final_note}"
+            self._conn.execute(
+                """
+                INSERT INTO messages (task_id, sender, recipient, kind, body, created_at)
+                VALUES (?, ?, ?, 'review', ?, ?)
+                """,
+                (existing["task_id"], clean_reviewer, existing["requester"], msg_body, now),
+            )
+            row = self._conn.execute(
+                """
+                SELECT r.*, t.title AS task_title, t.status AS task_status
+                FROM reviews r JOIN tasks t ON t.id = r.task_id
+                WHERE r.id = ?
+                """,
+                (review_id,),
+            ).fetchone()
+            return dict(row)
+
+    def pending_reviews(
+        self,
+        reviewer: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List pending review requests, optionally filtered by reviewer."""
+        clean_reviewer = reviewer.strip() if reviewer else None
+        params: list[Any] = []
+        where = "WHERE r.status = 'pending'"
+        if clean_reviewer:
+            where += " AND r.reviewer = ?"
+            params.append(clean_reviewer)
+        params.append(max(1, limit))
+        rows = self._conn.execute(
+            f"""
+            SELECT r.*, t.title AS task_title, t.status AS task_status
+            FROM reviews r JOIN tasks t ON t.id = r.task_id
+            {where}
+            ORDER BY r.id ASC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _parse_iso_age_hours(self, ts: str, now_dt: dt.datetime) -> float:
+        try:
+            parsed = dt.datetime.fromisoformat(ts)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            delta = (now_dt - parsed).total_seconds() / 3600.0
+            return round(max(0.0, delta), 2)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def handoff_status(
+        self,
+        recipient: str | None = None,
+        stale_hours: float = DEFAULT_STALE_HOURS,
+        limit: int = 20,
+        include_completed: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Classify handoff messages by delivery/read, claim, completion, and review outcome."""
+        if stale_hours < 0:
+            raise HandshkError("stale_hours must be >= 0.")
+        clean_recipient = recipient.strip() if recipient else None
+        clauses = ["m.kind = 'handoff'"]
+        params: list[Any] = []
+        if clean_recipient:
+            clauses.append("m.recipient = ?")
+            params.append(clean_recipient)
+        where = " AND ".join(clauses)
+        rows = self._conn.execute(
+            f"""
+            SELECT m.*, t.title AS task_title, t.status AS task_status, t.owner AS task_owner
+            FROM messages m
+            LEFT JOIN tasks t ON t.id = m.task_id
+            WHERE {where}
+            ORDER BY m.id ASC
+            """,
+            params,
+        ).fetchall()
+
+        task_ids = list({r["task_id"] for r in rows if r["task_id"]})
+        latest_review: dict[str, str] = {}
+        if task_ids:
+            ph = ",".join("?" for _ in task_ids)
+            for rr in self._conn.execute(
+                f"SELECT task_id, status FROM reviews WHERE task_id IN ({ph}) ORDER BY id ASC",
+                task_ids,
+            ).fetchall():
+                latest_review[rr["task_id"]] = rr["status"]
+
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            read = r["read_at"] is not None
+            task_status = r["task_status"]
+            task_owner = r["task_owner"]
+            claimed = bool(
+                r["task_id"]
+                and task_owner == r["recipient"]
+                and task_status in ("in_progress", "done")
+            )
+            completed = bool(r["task_id"] and task_status == "done")
+            review_outcome = latest_review.get(r["task_id"]) if r["task_id"] else None
+            if review_outcome in VALID_REVIEW_OUTCOMES:
+                stage = "reviewed"
+            elif review_outcome == "pending":
+                stage = "awaiting_review"
+            elif completed:
+                stage = "completed"
+            elif claimed:
+                stage = "claimed"
+            elif read:
+                stage = "read_unclaimed"
+            else:
+                stage = "delivered_unread"
+
+            if not include_completed and stage in ("completed", "reviewed"):
+                continue
+
+            age_hours = self._parse_iso_age_hours(r["created_at"], now_dt)
+            stale = stage in ("delivered_unread", "read_unclaimed") and age_hours >= stale_hours
+            results.append(
+                {
+                    "id": r["id"],
+                    "task_id": r["task_id"],
+                    "task_title": r["task_title"],
+                    "sender": r["sender"],
+                    "recipient": r["recipient"],
+                    "body": r["body"],
+                    "created_at": r["created_at"],
+                    "read_at": r["read_at"],
+                    "delivery": "delivered",
+                    "read": read,
+                    "claimed": claimed,
+                    "completed": completed,
+                    "review_outcome": review_outcome,
+                    "stage": stage,
+                    "age_hours": age_hours,
+                    "stale": stale,
+                }
+            )
+        return results[: max(1, limit)]
 
     def send_message(
         self,
@@ -1070,16 +1363,77 @@ class Store:
             "unread": scalar("SELECT COUNT(*) FROM messages WHERE read_at IS NULL"),
         }
 
-    def prime(self, agent: str | None = None, limit: int = 3) -> dict[str, Any]:
+    def prime(
+        self,
+        agent: str | None = None,
+        limit: int = 3,
+        stale_hours: float = DEFAULT_STALE_HOURS,
+    ) -> dict[str, Any]:
         """Return compact project briefing designed for minimal token cost."""
-        active = self.list_tasks(status="in_progress", limit=limit)
-        ready = self.ready_tasks(limit=limit)
-        recent_done = self.recent_done(limit=limit)
-        unread = self.inbox(recipient=agent, include_read=False, ack=False, limit=limit)
-        return {
+        cap = max(1, limit)
+        active = self.list_tasks(status="in_progress", limit=cap)
+        ready = self.ready_tasks(limit=cap)
+        recent_done = self.recent_done(limit=cap)
+        unread = self.inbox(recipient=agent, include_read=False, ack=False, limit=cap)
+        brief: dict[str, Any] = {
             "counts": self.counts(),
             "active": active,
             "ready": ready,
             "unread": unread,
             "recent_done": recent_done,
         }
+        if agent and agent.strip():
+            me = agent.strip()
+            owned = self._rows_to_tasks(
+                self._conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE status = 'in_progress' AND owner = ?
+                    ORDER BY priority ASC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (me, cap),
+                ).fetchall()
+            )
+            reviews = self.pending_reviews(reviewer=me, limit=cap)
+            handoffs = self.handoff_status(
+                recipient=me,
+                stale_hours=stale_hours,
+                limit=max(cap * 4, 20),
+                include_completed=False,
+            )
+            stale_handoffs = [h for h in handoffs if h["stale"]][:cap]
+            next_actions: list[str] = []
+            for r in reviews:
+                next_actions.append(
+                    f"review #{r['id']} ({r['task_id']}): handshk review --resolve {r['id']} --as {me} --outcome approved|changes_requested"
+                )
+            for h in stale_handoffs:
+                if h["task_id"]:
+                    next_actions.append(
+                        f"stale handoff #{h['id']} ({h['stage']}, {h['age_hours']}h): handshk claim {h['task_id']} --as {me}"
+                    )
+                else:
+                    next_actions.append(
+                        f"stale handoff #{h['id']} ({h['stage']}, {h['age_hours']}h): handshk reply {h['id']} \"<status>\" --from {me}"
+                    )
+            for t in owned:
+                next_actions.append(
+                    f"continue {t['id']}: handshk close {t['id']} --as {me} --summary \"<outcome>\""
+                )
+            for m in unread:
+                if m["kind"] == "handoff" and m.get("task_id"):
+                    next_actions.append(
+                        f"handoff #{m['id']} ({m['task_id']}): handshk claim {m['task_id']} --as {me}"
+                    )
+            if not next_actions and ready:
+                next_actions.append(
+                    f"claim {ready[0]['id']}: handshk claim {ready[0]['id']} --as {me}"
+                )
+            brief["agent"] = me
+            brief["owned"] = owned
+            brief["pending_reviews"] = reviews
+            brief["stale_handoffs"] = stale_handoffs
+            brief["handoffs"] = handoffs[:cap]
+            brief["next_actions"] = next_actions[:cap]
+        return brief
