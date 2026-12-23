@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from .git_ctx import branch_name, head_short, worktree_repo
+from .git_ctx import branch_name, changes_since, commit_exists, head_short, worktree_repo
 
 DB_DIR = ".handshk"
 DB_NAME = "state.db"
@@ -85,6 +85,20 @@ CREATE TABLE IF NOT EXISTS reviews (
 
 CREATE INDEX IF NOT EXISTS idx_reviews_reviewer_status ON reviews(reviewer, status);
 CREATE INDEX IF NOT EXISTS idx_reviews_task ON reviews(task_id);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT,
+    title TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    files TEXT NOT NULL DEFAULT '',
+    commit_ref TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_decisions_task ON decisions(task_id);
 """
 
 FTS_SCHEMA = """
@@ -221,6 +235,22 @@ class Store:
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_reviews_task ON reviews(task_id)"
+        )
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT,
+                title TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                files TEXT NOT NULL DEFAULT '',
+                commit_ref TEXT NOT NULL DEFAULT '',
+                author TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE SET NULL
+            )
+        """)
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_decisions_task ON decisions(task_id)"
         )
         self._ensure_indexes_and_fts()
 
@@ -478,8 +508,153 @@ class Store:
         """Return the active default search backend ('fts5' or 'like')."""
         return "fts5" if self._fts_enabled else "like"
 
-    def search(self, query: str, limit: int = 5) -> dict[str, Any]:
-        """Search tasks and mailbox messages using FTS5 (escaped LIKE fallback if unavailable)."""
+    def add_decision(
+        self,
+        title: str,
+        rationale: str,
+        task_id: str | None = None,
+        files: list[str] | None = None,
+        commit_ref: str = "",
+        author: str = "",
+    ) -> dict[str, Any]:
+        """Record an architectural or technical decision with rationale."""
+        clean_title = title.strip()
+        clean_rationale = rationale.strip()
+        if not clean_title:
+            raise HandshkError("Decision title cannot be empty.")
+        if not clean_rationale:
+            raise HandshkError("Decision rationale is required.")
+        clean_files = ",".join(f.strip() for f in (files or []) if f.strip())
+        now = _now()
+        with self._write_tx():
+            if task_id:
+                self.get_task(task_id)
+            cur = self._conn.execute(
+                """
+                INSERT INTO decisions (task_id, title, rationale, files, commit_ref, author, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    clean_title,
+                    clean_rationale,
+                    clean_files,
+                    commit_ref.strip(),
+                    author.strip(),
+                    now,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM decisions WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+            return self._row_to_decision(row)
+
+    def _row_to_decision(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "task_id": row["task_id"],
+            "title": row["title"],
+            "rationale": row["rationale"],
+            "files": [f for f in row["files"].split(",") if f],
+            "commit_ref": row["commit_ref"],
+            "author": row["author"],
+            "created_at": row["created_at"],
+        }
+
+    def list_decisions(
+        self,
+        limit: int = 10,
+        task_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List recorded decisions newest-first."""
+        params: list[Any] = []
+        where = ""
+        if task_id:
+            where = "WHERE task_id = ?"
+            params.append(task_id)
+        params.append(max(1, limit))
+        rows = self._conn.execute(
+            f"SELECT * FROM decisions {where} ORDER BY id DESC LIMIT ?",
+            params,
+        ).fetchall()
+        return [self._row_to_decision(r) for r in rows]
+
+    def _search_archive(
+        self,
+        query: str,
+        limit: int,
+        seen_tasks: set[str],
+        seen_messages: set[Any],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+        """Search .handshk/archive.jsonl safely with deduplication and malformed-line tolerance."""
+        archive_path = self.path.parent / "archive.jsonl"
+        if not archive_path.is_file():
+            return [], [], 0
+        q = query.lower()
+        tasks: list[dict[str, Any]] = []
+        messages: list[dict[str, Any]] = []
+        skipped = 0
+        local_seen_tasks = set(seen_tasks)
+        local_seen_msgs = set(seen_messages)
+        try:
+            content = archive_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return [], [], 0
+        for raw in content.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                skipped += 1
+                continue
+            if not isinstance(obj, dict):
+                skipped += 1
+                continue
+            rec_type = obj.get("type")
+            data = obj.get("data")
+            if rec_type not in ("task", "message") or not isinstance(data, dict):
+                skipped += 1
+                continue
+            rec_id = data.get("id")
+            if rec_id is None:
+                skipped += 1
+                continue
+            if rec_type == "task":
+                tid = str(rec_id)
+                if tid in local_seen_tasks:
+                    continue
+                files_val = data.get("files") or []
+                files_text = " ".join(files_val) if isinstance(files_val, list) else str(files_val)
+                haystack = " ".join(
+                    str(data.get(k, "")) for k in ("title", "spec", "summary")
+                ) + " " + files_text
+                if q in haystack.lower():
+                    local_seen_tasks.add(tid)
+                    item = dict(data)
+                    item["source"] = "archive"
+                    tasks.append(item)
+            elif rec_type == "message":
+                if rec_id in local_seen_msgs:
+                    continue
+                haystack = " ".join(
+                    str(data.get(k, "")) for k in ("body", "sender", "recipient")
+                )
+                if q in haystack.lower():
+                    local_seen_msgs.add(rec_id)
+                    item = dict(data)
+                    item["source"] = "archive"
+                    messages.append(item)
+        return tasks[:limit], messages[:limit], skipped
+
+    def search(
+        self,
+        query: str,
+        limit: int = 5,
+        include_archive: bool = False,
+    ) -> dict[str, Any]:
+        """Search live tasks, messages, decisions, and archived JSONL with source labels and dedup."""
         query = query.strip()
         if not query:
             raise HandshkError("Search query cannot be empty.")
@@ -501,7 +676,7 @@ class Store:
                 """,
                 (fts_expr, cap),
             ).fetchall()
-            tasks = self._rows_to_tasks(t_rows)
+            tasks = [{**t, "source": "live"} for t in self._rows_to_tasks(t_rows)]
 
             m_rows = self._conn.execute(
                 """
@@ -514,7 +689,7 @@ class Store:
                 """,
                 (fts_expr, cap),
             ).fetchall()
-            messages = [dict(r) for r in m_rows]
+            messages = [{**dict(r), "source": "live"} for r in m_rows]
         else:
             engine = "like"
             like = f"%{_escape_like(query)}%"
@@ -530,7 +705,7 @@ class Store:
                 """,
                 (like, like, like, like, cap),
             ).fetchall()
-            tasks = self._rows_to_tasks(t_rows)
+            tasks = [{**t, "source": "live"} for t in self._rows_to_tasks(t_rows)]
 
             m_rows = self._conn.execute(
                 """
@@ -543,9 +718,44 @@ class Store:
                 """,
                 (like, like, like, cap),
             ).fetchall()
-            messages = [dict(r) for r in m_rows]
+            messages = [{**dict(r), "source": "live"} for r in m_rows]
 
-        return {"tasks": tasks, "messages": messages, "engine": engine}
+        like = f"%{_escape_like(query)}%"
+        d_rows = self._conn.execute(
+            """
+            SELECT * FROM decisions
+            WHERE title LIKE ? ESCAPE '\\'
+               OR rationale LIKE ? ESCAPE '\\'
+               OR files LIKE ? ESCAPE '\\'
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (like, like, like, cap),
+        ).fetchall()
+        decisions = [{**self._row_to_decision(r), "source": "live"} for r in d_rows]
+
+        archive_skipped = 0
+        if include_archive:
+            rem_t = max(0, cap - len(tasks))
+            rem_m = max(0, cap - len(messages))
+            a_tasks, a_msgs, archive_skipped = self._search_archive(
+                query,
+                limit=cap,
+                seen_tasks={t["id"] for t in tasks},
+                seen_messages={m["id"] for m in messages},
+            )
+            if rem_t:
+                tasks.extend(a_tasks[:rem_t])
+            if rem_m:
+                messages.extend(a_msgs[:rem_m])
+
+        return {
+            "tasks": tasks[:cap],
+            "messages": messages[:cap],
+            "decisions": decisions[:cap],
+            "engine": engine,
+            "archive_skipped": archive_skipped,
+        }
 
     def _read_existing_archive(self, archive_path: Path) -> tuple[list[str], set[tuple[str, Any]]]:
         """Load complete valid JSONL records from archive_path for idempotent retry."""
@@ -1363,6 +1573,82 @@ class Store:
             "unread": scalar("SELECT COUNT(*) FROM messages WHERE read_at IS NULL"),
         }
 
+    def _build_resume_context(
+        self,
+        recent_done: list[dict[str, Any]],
+        decisions: list[dict[str, Any]],
+        focus_tasks: list[dict[str, Any]],
+        limit: int,
+    ) -> dict[str, Any]:
+        """Build bounded resume context: revision delta, missing evidence, and relevant past fixes."""
+        cap = max(1, limit)
+        last_rev = ""
+        for t in recent_done:
+            if t.get("commit_ref"):
+                last_rev = t["commit_ref"]
+                break
+        if not last_rev:
+            for d in decisions:
+                if d.get("commit_ref"):
+                    last_rev = d["commit_ref"]
+                    break
+
+        rev_info: dict[str, Any] | None = None
+        if last_rev:
+            rev_info = changes_since(self.root, last_rev, max_lines=min(cap, 5))
+
+        missing_evidence: list[dict[str, Any]] = []
+        for t in recent_done:
+            reasons: list[str] = []
+            if not t.get("commit_ref"):
+                reasons.append("missing_commit")
+            elif not commit_exists(self.root, t["commit_ref"]):
+                reasons.append("commit_not_found")
+            if not t.get("files"):
+                reasons.append("missing_files")
+            if reasons:
+                missing_evidence.append({"id": t["id"], "reasons": reasons})
+            if len(missing_evidence) >= cap:
+                break
+
+        past_fixes: list[dict[str, Any]] = []
+        if focus_tasks:
+            focus_ids = {t["id"] for t in focus_tasks}
+            stop = {"the", "and", "for", "with", "from", "task", "add", "fix", "use"}
+            terms: list[str] = []
+            for t in focus_tasks[:2]:
+                for tok in re.findall(r"[A-Za-z0-9_]{3,}", t.get("title", "")):
+                    low = tok.lower()
+                    if low not in stop and low not in terms:
+                        terms.append(low)
+            seen_fix_ids: set[str] = set()
+            for term in terms[:3]:
+                if len(past_fixes) >= cap:
+                    break
+                hits = self.search(term, limit=cap, include_archive=True)
+                for hit in hits["tasks"]:
+                    if hit.get("status") != "done" or hit["id"] in focus_ids or hit["id"] in seen_fix_ids:
+                        continue
+                    seen_fix_ids.add(hit["id"])
+                    past_fixes.append(
+                        {
+                            "id": hit["id"],
+                            "title": str(hit.get("title", ""))[:80],
+                            "summary": str(hit.get("summary", "")).replace("\n", " ")[:120],
+                            "commit_ref": hit.get("commit_ref", ""),
+                            "source": hit.get("source", "live"),
+                        }
+                    )
+                    if len(past_fixes) >= cap:
+                        break
+
+        return {
+            "last_revision": last_rev or None,
+            "changes_since": rev_info,
+            "missing_evidence": missing_evidence,
+            "past_fixes": past_fixes,
+        }
+
     def prime(
         self,
         agent: str | None = None,
@@ -1375,6 +1661,17 @@ class Store:
         ready = self.ready_tasks(limit=cap)
         recent_done = self.recent_done(limit=cap)
         unread = self.inbox(recipient=agent, include_read=False, ack=False, limit=cap)
+        decisions_raw = self.list_decisions(limit=cap)
+        decisions = [
+            {
+                "id": d["id"],
+                "task_id": d["task_id"],
+                "title": d["title"][:80],
+                "rationale": d["rationale"].replace("\n", " ")[:120],
+                "commit_ref": d["commit_ref"],
+            }
+            for d in decisions_raw
+        ]
         brief: dict[str, Any] = {
             "counts": self.counts(),
             "active": active,
@@ -1382,6 +1679,9 @@ class Store:
             "unread": unread,
             "recent_done": recent_done,
         }
+        if decisions:
+            brief["decisions"] = decisions
+        focus_tasks = active
         if agent and agent.strip():
             me = agent.strip()
             owned = self._rows_to_tasks(
@@ -1436,4 +1736,9 @@ class Store:
             brief["stale_handoffs"] = stale_handoffs
             brief["handoffs"] = handoffs[:cap]
             brief["next_actions"] = next_actions[:cap]
+            focus_tasks = owned or active
+
+        resume = self._build_resume_context(recent_done, decisions_raw, focus_tasks, cap)
+        if resume["last_revision"] or resume["missing_evidence"] or resume["past_fixes"]:
+            brief["resume_context"] = resume
         return brief
