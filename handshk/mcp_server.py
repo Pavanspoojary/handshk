@@ -9,7 +9,7 @@ from typing import Any
 
 from . import __version__
 from .git_ctx import diff_summary, head_short
-from .store import HandshkError, Store
+from .store import DEFAULT_STALE_HOURS, HandshkError, Store
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -20,8 +20,9 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "agent": {"type": "string", "description": "Filter unread mailbox for this agent name"},
+                "agent": {"type": "string", "description": "Personalize briefing (owned, reviews, stale handoffs, next actions) and filter unread mailbox"},
                 "limit": {"type": "integer", "default": 3},
+                "stale_hours": {"type": "number", "default": DEFAULT_STALE_HOURS},
                 "include_diff": {"type": "boolean", "default": False},
             },
         },
@@ -102,8 +103,39 @@ TOOLS: list[dict[str, Any]] = [
                 "files": {"type": "array", "items": {"type": "string"}},
                 "commit_ref": {"type": "string"},
                 "agent": {"type": "string", "description": "Optional owner check before closing"},
+                "review_by": {"type": "string", "description": "Optional reviewer agent to route finished work for review"},
             },
             "required": ["task_id", "summary"],
+        },
+    },
+    {
+        "name": "handshk_review",
+        "description": "Request a task review, list pending reviews, or resolve a pending review with an explicit outcome.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["request", "resolve", "list"], "default": "list"},
+                "task_id": {"type": "string"},
+                "reviewer": {"type": "string"},
+                "requester": {"type": "string"},
+                "review_id": {"type": "integer"},
+                "outcome": {"type": "string", "enum": ["approved", "changes_requested"]},
+                "note": {"type": "string", "default": ""},
+                "limit": {"type": "integer", "default": 10},
+            },
+        },
+    },
+    {
+        "name": "handshk_handoffs",
+        "description": "List handoff messages with explicit delivery/read, claim, completion, review outcome, and stale status.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "recipient": {"type": "string"},
+                "stale_hours": {"type": "number", "default": DEFAULT_STALE_HOURS},
+                "include_completed": {"type": "boolean", "default": False},
+                "limit": {"type": "integer", "default": 20},
+            },
         },
     },
     {
@@ -153,7 +185,14 @@ def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
         agent = args.get("agent")
         if agent is not None and not isinstance(agent, str):
             raise ValueError("'agent' must be a string")
-        data = store.prime(agent=agent, limit=_optional_int(args, "limit", 3))
+        stale_hours = args.get("stale_hours", DEFAULT_STALE_HOURS)
+        if isinstance(stale_hours, bool) or not isinstance(stale_hours, (int, float)):
+            raise ValueError("'stale_hours' must be a number")
+        data = store.prime(
+            agent=agent,
+            limit=_optional_int(args, "limit", 3),
+            stale_hours=float(stale_hours),
+        )
         if args.get("include_diff"):
             data["diff_stat"] = diff_summary(store.root)
         return data
@@ -225,6 +264,9 @@ def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
         agent = args.get("agent")
         if agent is not None and not isinstance(agent, str):
             raise ValueError("'agent' must be a string")
+        review_by = args.get("review_by")
+        if review_by is not None and not isinstance(review_by, str):
+            raise ValueError("'review_by' must be a string")
         commit_ref = commit_raw or head_short(store.root)
         return store.close_task(
             task_id=_require_str(args, "task_id"),
@@ -232,6 +274,54 @@ def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
             files=files,
             commit_ref=commit_ref,
             agent=agent,
+            review_by=review_by,
+        )
+    if name == "handshk_review":
+        action = args.get("action", "list")
+        if action == "request":
+            note = args.get("note", "")
+            if not isinstance(note, str):
+                raise ValueError("'note' must be a string")
+            return store.request_review(
+                task_id=_require_str(args, "task_id"),
+                reviewer=_require_str(args, "reviewer"),
+                requester=_require_str(args, "requester"),
+                note=note,
+            )
+        if action == "resolve":
+            rid = args.get("review_id")
+            if isinstance(rid, bool) or not isinstance(rid, int):
+                raise ValueError("'review_id' must be an integer")
+            note = args.get("note", "")
+            if not isinstance(note, str):
+                raise ValueError("'note' must be a string")
+            return store.resolve_review(
+                review_id=rid,
+                reviewer=_require_str(args, "reviewer"),
+                outcome=_require_str(args, "outcome"),
+                note=note,
+            )
+        if action == "list":
+            reviewer = args.get("reviewer")
+            if reviewer is not None and not isinstance(reviewer, str):
+                raise ValueError("'reviewer' must be a string")
+            return store.pending_reviews(
+                reviewer=reviewer,
+                limit=_optional_int(args, "limit", 10),
+            )
+        raise ValueError(f"Unknown review action: {action}")
+    if name == "handshk_handoffs":
+        recipient = args.get("recipient")
+        if recipient is not None and not isinstance(recipient, str):
+            raise ValueError("'recipient' must be a string")
+        stale_hours = args.get("stale_hours", DEFAULT_STALE_HOURS)
+        if isinstance(stale_hours, bool) or not isinstance(stale_hours, (int, float)):
+            raise ValueError("'stale_hours' must be a number")
+        return store.handoff_status(
+            recipient=recipient,
+            stale_hours=float(stale_hours),
+            limit=_optional_int(args, "limit", 20),
+            include_completed=bool(args.get("include_completed", False)),
         )
     if name == "handshk_search":
         return store.search(
