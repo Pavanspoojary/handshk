@@ -311,6 +311,35 @@ def _card_box_lines(task: dict[str, Any], style_key: str, inner_w: int, pal: Pal
     return rows
 
 
+def _allocate_column_widths(usable: int, counts: list[int], gutter: int = 1) -> list[int]:
+    """Allocate board width dynamically so populated columns expand cleanly."""
+    n = len(counts)
+    if n == 0:
+        return []
+    avail = max(n, usable - gutter * (n - 1))
+    empty = [i for i, c in enumerate(counts) if c == 0]
+    filled = [i for i, c in enumerate(counts) if c > 0]
+    widths = [0] * n
+    if not empty or not filled:
+        base, rem = divmod(avail, n)
+        for i in range(n):
+            widths[i] = base + (1 if i < rem else 0)
+        return widths
+    min_empty = max(14, min(20, avail // (n + 2)))
+    if min_empty * len(empty) + 22 * len(filled) > avail:
+        base, rem = divmod(avail, n)
+        for i in range(n):
+            widths[i] = base + (1 if i < rem else 0)
+        return widths
+    for i in empty:
+        widths[i] = min_empty
+    remaining = avail - min_empty * len(empty)
+    base, rem = divmod(remaining, len(filled))
+    for idx, col_i in enumerate(filled):
+        widths[col_i] = base + (1 if idx < rem else 0)
+    return widths
+
+
 def format_board(
     tasks: list[dict[str, Any]],
     unread: list[dict[str, Any]],
@@ -318,11 +347,12 @@ def format_board(
     pal: Palette,
     term_width: int | None = None,
 ) -> str:
-    """Render a spacious, rounded-card 4-column Kanban board in the terminal."""
+    """Render a responsive, rounded-card 4-column Kanban board sized to the terminal."""
     width = term_width if term_width is not None else shutil.get_terminal_size((108, 24)).columns
     cols = _board_columns(tasks)
     total = counts.get("open", 0) + counts.get("in_progress", 0) + counts.get("done", 0)
-    bar = _progress_bar(counts.get("done", 0), total, width=10)
+    bar_w = 12 if width >= 110 else (8 if width >= 72 else 6)
+    bar = _progress_bar(counts.get("done", 0), total, width=bar_w)
     bar_styled = pal.ok(bar) if counts.get("done", 0) == total and total > 0 else pal.dim(bar)
 
     stats = (
@@ -341,31 +371,37 @@ def format_board(
             if not items:
                 out.append(pal.dim("  (empty)"))
             else:
-                card_w = max(18, min(width - 2, 52))
+                card_w = max(18, width - 2)
                 for t in items[:6]:
                     for ln in _card_box_lines(t, style_key, card_w, pal):
                         out.append(f"  {ln}")
+        box_w = max(24, width)
     else:
         n_cols = len(cols)
-        gutter = " "
-        usable = min(width, 138)
-        col_w = max(18, (usable - (n_cols - 1)) // n_cols)
-        inner_w = col_w - 2  # outer panel borders: "│ " + inner + " │" -> subtract 4
-        content_w = inner_w - 2
+        gutter = 1
+        sep = " " * gutter
+        usable = max(72, width)
+        col_widths = _allocate_column_widths(usable, [len(items) for _, _, _, items in cols], gutter=gutter)
+        box_w = sum(col_widths) + gutter * (n_cols - 1)
 
         col_tops: list[str] = []
         col_hdrs: list[str] = []
         col_divs: list[str] = []
         col_bots: list[str] = []
         col_bodies: list[list[str]] = []
+        content_widths: list[int] = []
 
-        for label, style_key, glyph, items in cols:
+        for idx, (label, style_key, glyph, items) in enumerate(cols):
+            col_w = col_widths[idx]
+            inner_w = col_w - 2
+            content_w = inner_w - 2
+            content_widths.append(content_w)
             col_tops.append(pal.dim("╭" + "─" * inner_w + "╮"))
             col_divs.append(pal.dim("├" + "─" * inner_w + "┤"))
             col_bots.append(pal.dim("╰" + "─" * inner_w + "╯"))
 
             count_str = str(len(items))
-            left = f"{glyph} {label}"
+            left = _truncate(f"{glyph} {label}", max(4, content_w - len(count_str) - 1))
             pad = max(1, content_w - len(left) - len(count_str))
             hdr_line = _style_accent(left, style_key, pal) + (" " * pad) + pal.dim(count_str)
             col_hdrs.append(f"{pal.dim('│')} {hdr_line} {pal.dim('│')}")
@@ -374,8 +410,8 @@ def format_board(
             if not items:
                 body.append(pal.dim("no tasks".center(content_w)))
             else:
-                for idx, t in enumerate(items[:5]):
-                    if idx > 0:
+                for t_idx, t in enumerate(items[:5]):
+                    if t_idx > 0:
                         body.append(" " * content_w)
                     body.extend(_card_box_lines(t, style_key, content_w, pal))
                 if len(items) > 5:
@@ -383,30 +419,29 @@ def format_board(
             col_bodies.append(body)
 
         max_rows = max(len(b) for b in col_bodies)
-        out.append(gutter.join(col_tops))
-        out.append(gutter.join(col_hdrs))
-        out.append(gutter.join(col_divs))
+        out.append(sep.join(col_tops))
+        out.append(sep.join(col_hdrs))
+        out.append(sep.join(col_divs))
         pipe = pal.dim("│")
         for r_idx in range(max_rows):
             row_cells: list[str] = []
             for c_idx in range(n_cols):
+                cw = content_widths[c_idx]
                 if r_idx < len(col_bodies[c_idx]):
                     row_cells.append(f"{pipe} {col_bodies[c_idx][r_idx]} {pipe}")
                 else:
-                    row_cells.append(f"{pipe} {' ' * content_w} {pipe}")
-            out.append(gutter.join(row_cells))
-        out.append(gutter.join(col_bots))
+                    row_cells.append(f"{pipe} {' ' * cw} {pipe}")
+            out.append(sep.join(row_cells))
+        out.append(sep.join(col_bots))
 
     if unread:
-        if width >= 72:
-            box_w = n_cols * col_w + (n_cols - 1)
-        else:
-            box_w = max(24, min(width, 54))
         inner_mb = box_w - 2
-        mb_title = f" MAILBOX ({len(unread)} unread) "
+        shown_unread = unread[:4]
+        extra = max(0, len(unread) - len(shown_unread))
+        mb_title = f" MAILBOX ({len(unread)} unread{f' +{extra} more' if extra else ''}) "
         top_fill = max(1, inner_mb - len(mb_title) - 1)
         out.append(pal.warn("╭─" + mb_title + "─" * top_fill + "╮"))
-        for m in unread[:4]:
+        for m in shown_unread:
             ref = f" ({m['task_id']})" if m.get("task_id") else ""
             raw = f"#{m['id']} [{m['kind']}] {m['sender']}->{m['recipient']}{ref}: {m['body']}"
             clipped = _truncate(raw, inner_mb - 2)
