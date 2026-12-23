@@ -247,6 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("ui", aliases=["tui"], help="Launch interactive Kanban TUI (mouse + keyboard)")
 
     p_init = sub.add_parser("init", help="Initialize .handshk/state.db in current repo")
+    p_init.add_argument("--share-from", type=Path, help="Link an existing board from another Git worktree")
     p_init.add_argument("--json", action="store_true")
 
     p_add = sub.add_parser("add", help="Add a task with optional blockers")
@@ -374,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "init":
-            store, created = Store.init()
+            store, created = Store.init(share_from=args.share_from)
             try:
                 payload = {
                     "root": str(store.root),
@@ -386,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.json:
                 _print_json(payload)
             else:
-                state = "Initialized" if created else "Already initialized"
+                state = "Shared" if args.share_from else ("Initialized" if created else "Already initialized")
                 print(f"{pal.ok(state)}: {payload['db']}")
             return 0
 

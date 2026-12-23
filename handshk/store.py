@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .git_ctx import worktree_repo
+
 DB_DIR = ".handshk"
 DB_NAME = "state.db"
 VALID_STATUSES = ("open", "in_progress", "blocked", "done")
@@ -140,7 +142,7 @@ def find_root(start: Path | None = None) -> Path | None:
     """Walk upward from start to find an initialized .handshk directory."""
     cur = (start or Path.cwd()).resolve()
     for candidate in (cur, *cur.parents):
-        if (candidate / DB_DIR / DB_NAME).is_file():
+        if db_path(candidate).is_file() or db_path(candidate).is_symlink():
             return candidate
     return None
 
@@ -154,7 +156,7 @@ class Store:
 
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
-        self.path = db_path(self.root)
+        self.path = db_path(self.root).resolve()
         if not self.path.is_file():
             raise HandshkError(f"Not initialized in {self.root}. Run: handshk init")
         self._conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
@@ -214,10 +216,26 @@ class Store:
                 )
 
     @classmethod
-    def init(cls, root: Path | None = None) -> tuple["Store", bool]:
+    def init(cls, root: Path | None = None, *, share_from: Path | None = None) -> tuple["Store", bool]:
         """Initialize .handshk/state.db in root. Returns (store, created)."""
         target = (root or Path.cwd()).resolve()
         path = db_path(target)
+        if share_from is not None:
+            source = share_from.resolve()
+            repo = worktree_repo(target)
+            if not repo or repo != worktree_repo(source) or source == target:
+                raise HandshkError("Choose another worktree root of the same Git repository.")
+            with cls(source) as board:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.symlink_to(board.path)
+                except FileExistsError as exc:
+                    raise HandshkError(f"Refusing to replace existing board: {path}") from exc
+                except OSError as exc:
+                    raise HandshkError(f"Cannot link shared board: {exc}") from exc
+            return cls(target), False
+        if path.is_symlink():
+            return cls(target), False
         created = not path.is_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(path, timeout=10.0, isolation_level=None)
@@ -537,7 +555,7 @@ class Store:
             raise HandshkError("older_than_days must be >= 0.")
         cutoff_dt = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=older_than_days)
         cutoff = cutoff_dt.replace(microsecond=0).isoformat()
-        archive_path = self.root / DB_DIR / "archive.jsonl"
+        archive_path = self.path.parent / "archive.jsonl"
         size_before = self.path.stat().st_size if self.path.is_file() else 0
 
         if dry_run:

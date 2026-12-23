@@ -55,3 +55,12 @@ def diff_summary(cwd: Path, max_lines: int = 20) -> str:
     if len(lines) > max_lines:
         return "\n".join([*lines[:max_lines], f"... (+{len(lines) - max_lines} more)"])
     return "\n".join(lines)
+
+
+def worktree_repo(root: Path) -> Path | None:
+    """Identify a worktree by its common Git directory, only at its top level."""
+    top = _run_git(root, ["rev-parse", "--show-toplevel"])
+    if not top or Path(top).resolve() != root:
+        return None
+    common = _run_git(root, ["rev-parse", "--git-common-dir"])
+    return (root / common).resolve() if common else None

@@ -236,3 +236,18 @@ python3 -m unittest discover -s tests -v
 ## License
 
 MIT
+
+## Share a board across Git worktrees
+
+From the root of a second local worktree with no board, run
+`handshk init --share-from /absolute/path/to/main-checkout`. Both roots must
+belong to the same Git repository. This creates a file symlink at
+`.handshk/state.db` and refuses to replace existing data. Keep that directory
+ignored in Git. Use a local filesystem with symlink support.
+
+Tasks, claims, mail and the archive live together in the source checkout.
+Each worktree keeps its own Git diff and closing commit. Start MCP in the
+worktree you edit, or pass its path to `handshk mcp --root`.
+Keep the source checkout in place. To detach, stop clients in the linked
+checkout, verify that its `.handshk/state.db` is a symlink, and unlink only
+that symlink. Run `handshk init` there for an independent empty board.
