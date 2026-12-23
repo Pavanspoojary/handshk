@@ -217,7 +217,8 @@ def _lane(
         if ri > start and gap:
             rows.append([("dim", edge + " " * (width - 2 * len(edge)) + edge)])
         top = y + len(rows)
-        hits.append((top, top + card_h - 1, x, x + width - 1, ci, ri))
+        inset = 2 if framed else 1
+        hits.append((top, top + card_h - 1, x + inset, x + width - 1 - inset, ci, ri))
         border = "selected_border" if ri == selected else "dim"
         if boxed:
             rows.append([("dim", "│ "), (border, "╭" + "─" * (body + 2) + "╮"), ("dim", " │")])
