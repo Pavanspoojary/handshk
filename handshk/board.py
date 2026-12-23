@@ -173,7 +173,20 @@ def _card(task: dict, width: int, height: int, selected: bool, style: str):
     return rows
 
 
-def _lane(ci, items, total, width, height, selected, scroll, x, y, framed):
+def _lane(
+    ci,
+    items,
+    total,
+    width,
+    height,
+    selected,
+    scroll,
+    x,
+    y,
+    framed,
+    *,
+    follow_selection: bool = True,
+):
     label, style, glyph = COL_META[ci]
     room = height - (2 if framed else 1)
     boxed = framed and room >= 10 and width >= 22
@@ -181,10 +194,11 @@ def _lane(ci, items, total, width, height, selected, scroll, x, y, framed):
     card_h = 3 if room >= 7 and body >= 16 else 2 if room >= 2 else 1
     card_h += 2 if boxed else 0
     gap = int(room >= 5 and (not boxed or room >= 11))
-    capacity = (room + gap) // (card_h + gap)
+    capacity = max(1, (room + gap) // (card_h + gap))
+    win_selected = selected if follow_selection else None
     start, end = compute_visible_window(
         [card_h] * len(items), room,
-        min(scroll[ci], max(0, len(items) - capacity)), selected, gap)
+        min(scroll[ci], max(0, len(items) - capacity)), win_selected, gap)
     scroll[ci] = start
     title = f"{glyph} {label} ({total})"
     if start or end < total:
@@ -217,11 +231,41 @@ def _lane(ci, items, total, width, height, selected, scroll, x, y, framed):
         blank = [("dim", "│" + " " * (width - 2) + "│")]
         rows.extend([blank] * (height - len(rows) - 1))
         rows.append([("dim", "╰" + "─" * (width - 2) + "╯")])
+        # Draw a compact right-border scrollbar thumb when the column overflows.
+        visible = end - start
+        item_total = max(len(items), total)
+        if item_total > visible and visible > 0 and room > 0:
+            thumb_h = max(1, round(room * visible / item_total))
+            max_start = max(1, item_total - visible)
+            thumb_off = min(room - thumb_h, round((room - thumb_h) * start / max_start))
+            thumb_style = "selected_border" if selected is not None else style
+            for r_i in range(thumb_off, thumb_off + thumb_h):
+                row_idx = 1 + r_i
+                if 1 <= row_idx < len(rows) - 1 and rows[row_idx]:
+                    last_style, last_text = rows[row_idx][-1]
+                    if last_text.endswith("│"):
+                        prefix = last_text[:-1]
+                        if prefix:
+                            rows[row_idx][-1] = (last_style, prefix)
+                            rows[row_idx].append((thumb_style, "┃"))
+                        else:
+                            rows[row_idx][-1] = (thumb_style, "┃")
     return rows, hits
 
 
-def layout(columns, unread, counts, width, height, *, selected=None, scroll=None, query=""):
-    """One vertical stack per status. Never split a lane into horizontal tiles."""
+def layout_with_lanes(
+    columns,
+    unread,
+    counts,
+    width,
+    height,
+    *,
+    selected=None,
+    scroll=None,
+    query="",
+    follow_selection: bool = True,
+):
+    """Return (rows, hits, lanes) where each lane is (y1, y2, x1, x2, col_idx)."""
     width, height = max(1, width), max(1, height)
     totals = [counts["ready"], max(0, counts["open"] - counts["ready"]),
               counts["in_progress"], counts["done"]]
@@ -236,8 +280,9 @@ def layout(columns, unread, counts, width, height, *, selected=None, scroll=None
     rows = [[("header", _fit(title, width - len(mail))),
              ("mailbox_unread" if unread else "dim", mail)]]
     hits = []
+    lane_bounds = []
     if width < 12 or height < 3:
-        return rows, hits
+        return rows, hits, lane_bounds
     scroll = scroll if scroll is not None else [0] * 4
     interactive = selected is not None
     if query:
@@ -269,10 +314,13 @@ def layout(columns, unread, counts, width, height, *, selected=None, scroll=None
             # Reserve a heading and a card for each remaining populated lane.
             reserve = sum(1 + bool(c) for c in columns[ci+1:])
             available = max(2, budget - reserve)
+            lane_top = len(rows)
             panel, _ = _lane(ci, columns[ci], totals[ci], width, available,
-                             None, scroll, 0, len(rows), False)
+                             None, scroll, 0, lane_top, False,
+                             follow_selection=follow_selection)
             if not columns[ci]:
                 panel = panel[:1]
+            lane_bounds.append((lane_top, lane_top + len(panel) - 1, 0, width - 1, ci))
             rows.extend(panel)
             budget -= len(panel)
     else:
@@ -281,12 +329,15 @@ def layout(columns, unread, counts, width, height, *, selected=None, scroll=None
             budget = min(budget, max(4, 1 + 4 * max(map(len, columns))))
         panels = []
         x = 0
+        lane_top = len(rows)
         for ci, w in zip(lanes, widths):
             focus = selected[1] if interactive and selected[0] == ci else None
             panel, bounds = _lane(ci, columns[ci], totals[ci], w, budget,
-                                  focus, scroll, x, len(rows), budget >= 4)
+                                  focus, scroll, x, lane_top, budget >= 4,
+                                  follow_selection=follow_selection)
             panels.append(panel)
             hits.extend(bounds)
+            lane_bounds.append((lane_top, lane_top + budget - 1, x, x + w - 1, ci))
             x += w + 1
         for line in range(budget):
             spans = []
@@ -307,4 +358,14 @@ def layout(columns, unread, counts, width, height, *, selected=None, scroll=None
                 prefix = f"#{m['id']}{ref}  "
             rows.append([("dim", "│ "), ("default", _fit(prefix + m["body"], width - 4)), ("dim", " │")])
         rows.append([("dim", "╰" + "─" * (width - 2) + "╯")])
+    return rows, hits, lane_bounds
+
+
+def layout(columns, unread, counts, width, height, *, selected=None, scroll=None, query="", follow_selection: bool = True):
+    """One vertical stack per status. Never split a lane into horizontal tiles."""
+    rows, hits, _ = layout_with_lanes(
+        columns, unread, counts, width, height,
+        selected=selected, scroll=scroll, query=query,
+        follow_selection=follow_selection,
+    )
     return rows, hits
