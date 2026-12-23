@@ -28,12 +28,17 @@ class ResponsiveLayoutTests(unittest.TestCase):
                 self.assertEqual(sum(widths) + 3, usable, f"usable={usable} counts={counts}")
                 self.assertTrue(all(w >= 14 for w in widths))
 
-    def test_empty_columns_yield_space_to_populated_column(self) -> None:
-        widths = compute_column_widths(160, [0, 0, 0, 14], gutter=1)
-        self.assertLess(widths[0], 25)
-        self.assertLess(widths[1], 25)
-        self.assertLess(widths[2], 25)
-        self.assertGreater(widths[3], 85)
+    def test_empty_columns_yield_space_without_overstretching(self) -> None:
+        widths = compute_column_widths(205, [0, 0, 0, 14], gutter=1)
+        # Populated column is wider than empty columns, but stays balanced (no 140-col ribbon).
+        self.assertGreater(widths[3], widths[0])
+        self.assertLessEqual(widths[3], 72)
+        self.assertGreaterEqual(widths[0], 40)
+        self.assertEqual(sum(widths) + 3, 205)
+
+        w160 = compute_column_widths(160, [0, 0, 0, 14], gutter=1)
+        self.assertGreater(w160[3], w160[0])
+        self.assertLessEqual(w160[3], 60)
 
     def test_static_board_aligns_columns_and_mailbox_flush(self) -> None:
         pal = Palette(force_no_color=True)
