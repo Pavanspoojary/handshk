@@ -276,35 +276,32 @@ def compute_column_widths(
     counts: list[int],
     gutter: int = 1,
 ) -> list[int]:
-    """Allocate terminal width dynamically so populated columns get more room."""
+    """Allocate terminal width proportionally so populated columns get more room without stretching."""
     n = len(counts)
     if n == 0:
         return []
     avail = max(n, usable - gutter * (n - 1))
-    empty = [i for i, c in enumerate(counts) if c == 0]
-    filled = [i for i, c in enumerate(counts) if c > 0]
+    has_empty = any(c == 0 for c in counts)
+    has_filled = any(c > 0 for c in counts)
+    if not has_empty or not has_filled or avail < n * 21:
+        weights = [1.0] * n
+    else:
+        weights = [1.5 if c > 0 else 1.0 for c in counts]
 
-    widths = [0] * n
-    if not empty or not filled:
-        base, rem = divmod(avail, n)
-        for i in range(n):
-            widths[i] = base + (1 if i < rem else 0)
-        return widths
-
-    # Keep empty columns compact but readable; give surplus width to active columns.
-    min_empty = max(14, min(20, avail // (n + 2)))
-    if min_empty * len(empty) + 22 * len(filled) > avail:
-        base, rem = divmod(avail, n)
-        for i in range(n):
-            widths[i] = base + (1 if i < rem else 0)
-        return widths
-
-    for i in empty:
-        widths[i] = min_empty
-    remaining = avail - min_empty * len(empty)
-    base, rem = divmod(remaining, len(filled))
-    for idx, col_i in enumerate(filled):
-        widths[col_i] = base + (1 if idx < rem else 0)
+    total_w = sum(weights)
+    raw = [(w / total_w) * avail for w in weights]
+    widths = [max(1, int(x)) for x in raw]
+    diff = avail - sum(widths)
+    order = sorted(range(n), key=lambda i: raw[i] - int(raw[i]), reverse=True)
+    idx = 0
+    step = 1 if diff > 0 else -1
+    for _ in range(abs(diff)):
+        target = order[idx % n]
+        if step < 0 and widths[target] <= 1:
+            idx += 1
+            continue
+        widths[target] += step
+        idx += 1
     return widths
 
 
