@@ -68,3 +68,40 @@ def worktree_repo(root: Path) -> Path | None:
 
 def branch_name(root: Path) -> str:
     return _run_git(root, ["symbolic-ref", "--short", "-q", "HEAD"]) or ""
+
+
+def commit_exists(cwd: Path, rev: str) -> bool:
+    """Return True if rev resolves to a commit object in cwd's git repository."""
+    ref = (rev or "").strip()
+    if not ref or ref.startswith("-"):
+        return False
+    return _run_git(cwd, ["cat-file", "-t", ref]) == "commit"
+
+
+def changes_since(cwd: Path, rev: str, max_lines: int = 8) -> dict[str, object]:
+    """Return bounded summary of commits/files changed since rev, flagging missing commits."""
+    ref = (rev or "").strip()
+    cur = head_short(cwd)
+    if not ref or not commit_exists(cwd, ref):
+        return {
+            "base": ref,
+            "current": cur,
+            "exists": False,
+            "files": [],
+            "summary": "",
+            "truncated": False,
+        }
+    cap = max(1, max_lines)
+    raw_files = _run_git(cwd, ["diff", "--name-only", ref, "HEAD"]) or ""
+    all_files = [ln.strip() for ln in raw_files.splitlines() if ln.strip()]
+    stat = _run_git(cwd, ["diff", "--stat", ref, "HEAD"]) or ""
+    stat_lines = [ln for ln in stat.splitlines() if ln.strip()]
+    truncated = len(all_files) > cap or len(stat_lines) > cap
+    return {
+        "base": ref,
+        "current": cur,
+        "exists": True,
+        "files": all_files[:cap],
+        "summary": "\n".join(stat_lines[:cap]),
+        "truncated": truncated,
+    }
