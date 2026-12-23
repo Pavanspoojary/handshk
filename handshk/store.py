@@ -252,6 +252,14 @@ class Store:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_decisions_task ON decisions(task_id)"
         )
+        # Referenced tasks must remain valid foreign-key targets after archival.
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS archived_refs (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            CREATE VIEW IF NOT EXISTS live_tasks AS
+                SELECT * FROM tasks WHERE id NOT IN (SELECT task_id FROM archived_refs);
+        """)
         self._ensure_indexes_and_fts()
 
     @contextmanager
@@ -362,6 +370,9 @@ class Store:
     def _rows_to_tasks(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         if not rows:
             return []
+        if len(rows) > 500:
+            return [task for i in range(0, len(rows), 500)
+                    for task in self._rows_to_tasks(rows[i:i+500])]
         ids = [r["id"] for r in rows]
         ph = ",".join("?" for _ in ids)
         all_blockers: dict[str, list[str]] = {tid: [] for tid in ids}
@@ -418,7 +429,7 @@ class Store:
 
     def get_task(self, task_id: str) -> dict[str, Any]:
         row = self._conn.execute(
-            "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            "SELECT * FROM live_tasks WHERE id = ?", (task_id,)
         ).fetchone()
         if not row:
             raise HandshkError(f"Task not found: {task_id}")
@@ -487,17 +498,29 @@ class Store:
             self._conn.execute("DELETE FROM claim_context WHERE task_id = ?", (task_id,))
             return self.get_task(task_id)
 
-    def recent_done(self, limit: int = 10) -> list[dict[str, Any]]:
+    def recent_done(self, limit: int = 10, offset: int = 0) -> list[dict[str, Any]]:
         """Return recently closed tasks (compressed memory ledger)."""
         rows = self._conn.execute(
             """
-            SELECT * FROM tasks WHERE status = 'done'
+            SELECT * FROM live_tasks WHERE status = 'done'
             ORDER BY updated_at DESC, id DESC
-            LIMIT ?
+            LIMIT ? OFFSET ?
             """,
-            (max(1, limit),),
+            (max(1, limit), max(0, offset)),
         ).fetchall()
         return self._rows_to_tasks(rows)
+
+    def search_done(self, query: str) -> list[dict[str, Any]]:
+        """Search complete history independently of the current board window."""
+        needle = query.strip().casefold()
+        rows = self._conn.execute("""
+            SELECT * FROM live_tasks WHERE status='done' ORDER BY updated_at DESC, id DESC
+        """)
+        matches = [r for r in rows if any(needle in r[k].casefold()
+                                         for k in ("id", "title", "commit_ref"))]
+        live = self._rows_to_tasks(matches)
+        archived, _, _ = self._search_archive(needle, None, {t["id"] for t in live}, set(), done_only=True)
+        return sorted(live + archived, key=lambda t: str(t.get("updated_at", "")), reverse=True)
 
     def integrity_check(self) -> str:
         row = self._conn.execute("PRAGMA integrity_check").fetchone()
@@ -582,15 +605,16 @@ class Store:
     def _search_archive(
         self,
         query: str,
-        limit: int,
+        limit: int | None,
         seen_tasks: set[str],
         seen_messages: set[Any],
+        *, done_only: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
         """Search .handshk/archive.jsonl safely with deduplication and malformed-line tolerance."""
         archive_path = self.path.parent / "archive.jsonl"
         if not archive_path.is_file():
             return [], [], 0
-        q = query.lower()
+        q = query.casefold()
         tasks: list[dict[str, Any]] = []
         messages: list[dict[str, Any]] = []
         skipped = 0
@@ -618,30 +642,38 @@ class Store:
                 skipped += 1
                 continue
             rec_id = data.get("id")
-            if rec_id is None:
+            if not isinstance(rec_id, (int, str)):
                 skipped += 1
                 continue
             if rec_type == "task":
                 tid = str(rec_id)
                 if tid in local_seen_tasks:
                     continue
+                if done_only:
+                    if data.get("status") != "done" or not isinstance(data.get("title"), str):
+                        continue
+                    if not any(q in str(data.get(k, "")).casefold() for k in ("id", "title", "commit_ref")):
+                        continue
+                    tasks.append({"priority": 2, **data, "id": tid, "source": "archive"})
+                    local_seen_tasks.add(tid)
+                    continue
                 files_val = data.get("files") or []
                 files_text = " ".join(files_val) if isinstance(files_val, list) else str(files_val)
                 haystack = " ".join(
                     str(data.get(k, "")) for k in ("title", "spec", "summary")
                 ) + " " + files_text
-                if q in haystack.lower():
+                if q in haystack.casefold():
                     local_seen_tasks.add(tid)
                     item = dict(data)
                     item["source"] = "archive"
                     tasks.append(item)
-            elif rec_type == "message":
+            elif rec_type == "message" and not done_only:
                 if rec_id in local_seen_msgs:
                     continue
                 haystack = " ".join(
                     str(data.get(k, "")) for k in ("body", "sender", "recipient")
                 )
-                if q in haystack.lower():
+                if q in haystack.casefold():
                     local_seen_msgs.add(rec_id)
                     item = dict(data)
                     item["source"] = "archive"
@@ -669,7 +701,7 @@ class Store:
                 """
                 SELECT t.*
                 FROM tasks_fts f
-                JOIN tasks t ON t.id = f.id
+                JOIN live_tasks t ON t.id = f.id
                 WHERE tasks_fts MATCH ?
                 ORDER BY bm25(tasks_fts) ASC
                 LIMIT ?
@@ -695,7 +727,7 @@ class Store:
             like = f"%{_escape_like(query)}%"
             t_rows = self._conn.execute(
                 """
-                SELECT * FROM tasks
+                SELECT * FROM live_tasks
                 WHERE title LIKE ? ESCAPE '\\'
                    OR spec LIKE ? ESCAPE '\\'
                    OR summary LIKE ? ESCAPE '\\'
@@ -769,17 +801,19 @@ class Store:
                 continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+            except json.JSONDecodeError as exc:
+                raise HandshkError("Invalid archive JSON. Existing archive left untouched.") from exc
             rec_type = obj.get("type") if isinstance(obj, dict) else None
             rec_data = obj.get("data") if isinstance(obj, dict) else None
             rec_id = rec_data.get("id") if isinstance(rec_data, dict) else None
-            if rec_type in ("task", "message") and rec_id is not None:
+            if rec_type in ("task", "message") and isinstance(rec_id, (str, int)):
                 key = (rec_type, rec_id)
                 if key in seen:
                     continue
                 seen.add(key)
                 valid_lines.append(json.dumps(obj))
+            else:
+                raise HandshkError("Unknown archive record. Existing archive left untouched.")
         return valid_lines, seen
 
     def _write_archive_atomic(
@@ -825,87 +859,82 @@ class Store:
                 pass
             raise
 
-    def archive(self, older_than_days: int = 30, dry_run: bool = False) -> dict[str, Any]:
-        """Archive closed tasks (without unread mail) and old read messages to .handshk/archive.jsonl."""
+    def archive_settings(self) -> tuple[bool, int]:
+        settings = dict(self._conn.execute("SELECT key, value FROM meta WHERE key LIKE 'archive_%'"))
+        return settings.get("archive_mode") == "auto", int(settings.get("archive_days", "30"))
+
+    def set_archive_settings(self, auto: bool, days: int) -> None:
+        if not 1 <= days <= 36500:
+            raise HandshkError("Choose an archive age between 1 and 36500 days.")
+        with self._write_tx():
+            self._conn.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", [
+                ("archive_mode", "auto" if auto else "manual"), ("archive_days", str(days))
+            ])
+
+    def auto_archive(self) -> int:
+        if not self.archive_settings()[0]:
+            return 0
+        # Check and record the run under the same lock across all linked worktrees.
+        with self._write_tx():
+            auto, days = self.archive_settings()
+            last = self._conn.execute("SELECT value FROM meta WHERE key='archive_last'").fetchone()
+            now = dt.datetime.now(dt.timezone.utc)
+            if not auto or (last and now - dt.datetime.fromisoformat(last[0]) < dt.timedelta(days=1)):
+                return 0
+            count, _ = self._archive_rows((now - dt.timedelta(days=days)).isoformat(),
+                                          dry_run=False, tasks_only=True)
+            self._conn.execute("INSERT OR REPLACE INTO meta VALUES ('archive_last', ?)", (now.isoformat(),))
+            return count
+
+    def _archive_rows(self, cutoff: str, dry_run: bool, tasks_only: bool) -> tuple[int, int]:
+        rows = self._conn.execute("""
+            SELECT t.* FROM live_tasks t
+            WHERE t.status='done' AND t.updated_at <= ?
+              AND NOT EXISTS (SELECT 1 FROM messages WHERE task_id=t.id AND read_at IS NULL)
+              AND NOT EXISTS (SELECT 1 FROM reviews WHERE task_id=t.id AND status='pending')
+            ORDER BY t.updated_at, t.id
+        """, (cutoff,)).fetchall()
+        messages = [] if tasks_only else self._conn.execute("""
+            SELECT * FROM messages WHERE read_at <= ? ORDER BY id
+        """, (cutoff,)).fetchall()
+        if dry_run or not (rows or messages):
+            return len(rows), len(messages)
+        records = [{"type": "task", "data": t} for t in self._rows_to_tasks(rows)]
+        records.extend({"type": "message", "data": dict(m)} for m in messages)
+        self._write_archive_atomic(self.path.parent / "archive.jsonl", records)
+        self._conn.executemany("DELETE FROM messages WHERE id=?", [(m["id"],) for m in messages])
+        ids = [(r["id"],) for r in rows]
+        self._conn.executemany("INSERT INTO archived_refs VALUES (?)", ids)
+        # Only compact rows that can be removed without unlinking live history.
+        self._conn.executemany("""
+            DELETE FROM tasks WHERE id=?
+              AND NOT EXISTS (SELECT 1 FROM messages WHERE task_id=tasks.id)
+              AND NOT EXISTS (SELECT 1 FROM reviews WHERE task_id=tasks.id)
+              AND NOT EXISTS (SELECT 1 FROM decisions WHERE task_id=tasks.id)
+              AND NOT EXISTS (SELECT 1 FROM deps WHERE task_id=tasks.id OR blocker_id=tasks.id)
+        """, ids)
+        return len(rows), len(messages)
+
+    def archive(self, older_than_days: int = 30, dry_run: bool = False,
+                *, tasks_only: bool = False) -> dict[str, Any]:
         if older_than_days < 0:
             raise HandshkError("older_than_days must be >= 0.")
         cutoff_dt = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=older_than_days)
         cutoff = cutoff_dt.replace(microsecond=0).isoformat()
         archive_path = self.path.parent / "archive.jsonl"
-        size_before = self.path.stat().st_size if self.path.is_file() else 0
-
-        if dry_run:
-            old_tasks = self._rows_to_tasks(
-                self._conn.execute(
-                    """
-                    SELECT t.* FROM tasks t
-                    WHERE t.status = 'done'
-                      AND t.updated_at <= ?
-                      AND NOT EXISTS (
-                          SELECT 1 FROM messages m
-                          WHERE m.task_id = t.id AND m.read_at IS NULL
-                      )
-                    ORDER BY t.updated_at ASC
-                    """,
-                    (cutoff,),
-                ).fetchall()
-            )
-            old_msgs = [
-                dict(r)
-                for r in self._conn.execute(
-                    "SELECT * FROM messages WHERE read_at IS NOT NULL AND read_at <= ? ORDER BY id ASC",
-                    (cutoff,),
-                ).fetchall()
-            ]
-        else:
-            with self._write_tx():
-                old_tasks = self._rows_to_tasks(
-                    self._conn.execute(
-                        """
-                        SELECT t.* FROM tasks t
-                        WHERE t.status = 'done'
-                          AND t.updated_at <= ?
-                          AND NOT EXISTS (
-                              SELECT 1 FROM messages m
-                              WHERE m.task_id = t.id AND m.read_at IS NULL
-                          )
-                        ORDER BY t.updated_at ASC
-                        """,
-                        (cutoff,),
-                    ).fetchall()
-                )
-                old_msgs = [
-                    dict(r)
-                    for r in self._conn.execute(
-                        "SELECT * FROM messages WHERE read_at IS NOT NULL AND read_at <= ? ORDER BY id ASC",
-                        (cutoff,),
-                    ).fetchall()
-                ]
-                if old_tasks or old_msgs:
-                    records = [
-                        *({"type": "task", "data": t} for t in old_tasks),
-                        *({"type": "message", "data": m} for m in old_msgs),
-                    ]
-                    self._write_archive_atomic(archive_path, records)
-                    if old_msgs:
-                        m_ids = [m["id"] for m in old_msgs]
-                        ph = ",".join("?" for _ in m_ids)
-                        self._conn.execute(f"DELETE FROM messages WHERE id IN ({ph})", m_ids)
-                    if old_tasks:
-                        t_ids = [t["id"] for t in old_tasks]
-                        ph = ",".join("?" for _ in t_ids)
-                        self._conn.execute(f"DELETE FROM tasks WHERE id IN ({ph})", t_ids)
-            if old_tasks or old_msgs:
-                # VACUUM cannot run inside an open transaction.
-                self._conn.execute("VACUUM")
+        size_before = self.path.stat().st_size
+        with self._write_tx():
+            old_tasks, old_msgs = self._archive_rows(cutoff, dry_run, tasks_only)
+        if not dry_run and not tasks_only and (old_tasks or old_msgs):
+            self._conn.execute("VACUUM")
         size_after = self.path.stat().st_size if self.path.is_file() else 0
 
         return {
             "dry_run": dry_run,
             "older_than_days": older_than_days,
             "cutoff": cutoff,
-            "archived_tasks": len(old_tasks),
-            "archived_messages": len(old_msgs),
+            "archived_tasks": old_tasks,
+            "archived_messages": old_msgs,
             "archive_path": str(archive_path) if (old_tasks or old_msgs) and not dry_run else None,
             "bytes_before": size_before,
             "bytes_after": size_after,
@@ -947,7 +976,7 @@ class Store:
         with self._write_tx():
             for b in blockers:
                 exists = self._conn.execute(
-                    "SELECT 1 FROM tasks WHERE id = ?", (b,)
+                    "SELECT 1 FROM live_tasks WHERE id = ?", (b,)
                 ).fetchone()
                 if not exists:
                     raise HandshkError(f"Blocker task not found: {b}")
@@ -1015,7 +1044,7 @@ class Store:
         elif status:
             rows = self._conn.execute(
                 """
-                SELECT * FROM tasks WHERE status = ?
+                SELECT * FROM live_tasks WHERE status = ?
                 ORDER BY priority ASC, updated_at DESC
                 LIMIT ?
                 """,
@@ -1024,13 +1053,13 @@ class Store:
         else:
             rows = self._conn.execute(
                 """
-                SELECT * FROM tasks
+                SELECT * FROM live_tasks
                 ORDER BY CASE status
                     WHEN 'in_progress' THEN 0
                     WHEN 'open' THEN 1
                     WHEN 'blocked' THEN 2
                     ELSE 3
-                END, priority ASC, updated_at DESC
+                END, CASE WHEN status != 'done' THEN priority END, updated_at DESC, id DESC
                 LIMIT ?
                 """,
                 (max(1, limit),),
@@ -1569,7 +1598,7 @@ class Store:
             "in_progress": scalar(
                 "SELECT COUNT(*) FROM tasks WHERE status = 'in_progress'"
             ),
-            "done": scalar("SELECT COUNT(*) FROM tasks WHERE status = 'done'"),
+            "done": scalar("SELECT COUNT(*) FROM live_tasks WHERE status = 'done'"),
             "unread": scalar("SELECT COUNT(*) FROM messages WHERE read_at IS NULL"),
         }
 

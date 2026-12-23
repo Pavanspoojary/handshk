@@ -15,11 +15,14 @@ def snapshot(path: Path) -> dict:
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
-        recent = [dict(row) for row in db.execute("""
-            SELECT id, title, owner, commit_ref, updated_at FROM tasks
-            WHERE status='done' ORDER BY updated_at DESC, rowid DESC LIMIT 3
+        source = "live_tasks" if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='live_tasks'"
+        ).fetchone() else "tasks"
+        recent = [dict(row) for row in db.execute(f"""
+            SELECT id, title, owner, commit_ref, updated_at FROM {source}
+            WHERE status='done' ORDER BY updated_at DESC, id DESC LIMIT 3
         """)]
-        done = db.execute("SELECT count(*) FROM tasks WHERE status='done'").fetchone()[0]
+        done = db.execute(f"SELECT count(*) FROM {source} WHERE status='done'").fetchone()[0]
         tasks = {r["id"]: dict(r) for r in db.execute("""
             SELECT id, title, priority, status, owner, files, updated_at FROM tasks
             WHERE status != 'done' ORDER BY priority, created_at, id
