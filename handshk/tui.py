@@ -18,7 +18,7 @@ from .store import HandshkError, Store
 
 from .board import (
     COL_META, clip as _clip, compute_column_widths, compute_visible_window,
-    group_tasks, layout, cells,
+    group_tasks, layout_with_lanes, cells,
 )
 
 
@@ -35,6 +35,7 @@ class TuiState:
     row: int = 0
     col_scroll: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
     positions: list[int] = field(default_factory=lambda: [0] * 4)
+    follow_selection: bool = True
     query: str = ""
     inbox_row: int = 0
     view: str = "board"  # "board" | "detail" | "inbox"
@@ -106,7 +107,31 @@ class TuiState:
         self.positions[self.col] = self.row
         self.col = (self.col + delta) % len(COL_META)
         self.row = self.positions[self.col]
+        self.follow_selection = True
         self._clamp_row()
+
+    def scroll_col(self, col_idx: int, delta: int) -> bool:
+        """Independently scroll one column viewport without changing focus or selection."""
+        ci = max(0, min(col_idx, len(COL_META) - 1))
+        items = self.columns[ci]
+        if not items:
+            changed = self.col_scroll[ci] != 0
+            self.col_scroll[ci] = 0
+            return changed
+        prev = self.col_scroll[ci]
+        target = max(0, prev + delta)
+        if (ci == 3 and not self.query and delta > 0
+                and target + 10 >= len(items) and len(items) < self.counts["done"]):
+            if self.refresh_if_changed():
+                items = self.columns[ci]
+                target = max(0, prev + delta)
+            items.extend(self.store.recent_done(max(PAGE, target + 1 - len(items)), offset=len(items)))
+        clamped = max(0, min(target, len(items) - 1))
+        self.col_scroll[ci] = clamped
+        if clamped != prev:
+            self.follow_selection = False
+            return True
+        return False
 
     def move_row(self, delta: int) -> None:
         if self.view == "inbox":
@@ -125,6 +150,7 @@ class TuiState:
             if self.col == 3:
                 items.extend(self.store.recent_done(max(PAGE, target + 1 - len(items)), offset=len(items)))
         self.row = min(target, max(0, len(items) - 1))
+        self.follow_selection = True
 
     def selected_message(self) -> dict[str, Any] | None:
         if not self.all_messages or self.inbox_row >= len(self.all_messages):
@@ -220,10 +246,11 @@ def _prompt(stdscr: curses.window, label: str, initial: str = "") -> str | None:
             _safe_addstr(stdscr, max_y - 1, len(prefix), shown)
             stdscr.refresh()
             ch = stdscr.get_wch()
-            if ch == "\x1b" and not hasattr(curses, "BUTTON5_PRESSED"):
+            if ch == "\x1b":
                 if _legacy_mouse(stdscr) is not None:
                     stdscr.timeout(-1)
                     continue
+                return None
             if ch in ("\n", "\r"):
                 return "".join(buf).strip()
             if ch == "\x1b":
@@ -243,8 +270,11 @@ def _prompt(stdscr: curses.window, label: str, initial: str = "") -> str | None:
 
 def _draw_board(stdscr, state: TuiState, colors: dict[str, int]):
     height, width = stdscr.getmaxyx()
-    rows, hits = layout(state.columns, state.unread, state.counts, width - 1, height - 1,
-                        selected=(state.col, state.row), scroll=state.col_scroll, query=state.query)
+    rows, hits, lanes = layout_with_lanes(
+        state.columns, state.unread, state.counts, width - 1, height - 1,
+        selected=(state.col, state.row), scroll=state.col_scroll,
+        query=state.query, follow_selection=state.follow_selection,
+    )
     for y, spans in enumerate(rows):
         x = 0
         for style, text in spans:
@@ -253,7 +283,7 @@ def _draw_board(stdscr, state: TuiState, colors: dict[str, int]):
                 attr = colors["selected_border"] | curses.A_REVERSE
             _safe_addstr(stdscr, y, x, text, attr)
             x += cells(text)
-    return hits
+    return hits, lanes
 
 
 def _draw_detail(stdscr: curses.window, state: TuiState, colors: dict[str, int]) -> None:
@@ -461,11 +491,12 @@ def _settings(win, state, colors):
                 _safe_addstr(win, y+i, x, line, colors["ready"] if i == 0 else 0)
             win.refresh()
             key = win.getch()
-            if key == 27 and not hasattr(curses, "BUTTON5_PRESSED"):
+            if key == 27:
                 if _legacy_mouse(win) is not None:
                     win.timeout(-1)
                     continue
-            if key in (27, ord("q")):
+                return
+            if key == ord("q"):
                 return
             if key in (10, 13, curses.KEY_ENTER):
                 state.store.set_archive_settings(auto, days)
@@ -526,14 +557,15 @@ def _legacy_mouse(win):
 def _run_curses(stdscr: curses.window, store: Store) -> int:
     legacy = not hasattr(curses, "BUTTON5_PRESSED") and curses.tigetstr("kmous") == b"\x1b[M"
     curses.mousemask(curses.ALL_MOUSE_EVENTS)
-    if legacy:
-        sys.stdout.write("\033[?1006h")
+    # Lock mouse/trackpad wheel reporting inside the app so upward scroll never leaks to scrollback.
+    if sys.stdout.isatty():
+        sys.stdout.write("\033[?1000h\033[?1006h")
         sys.stdout.flush()
     try:
         return _event_loop(stdscr, store, legacy)
     finally:
-        if legacy:
-            sys.stdout.write("\033[?1006l")
+        if sys.stdout.isatty():
+            sys.stdout.write("\033[?1006l\033[?1000l")
             sys.stdout.flush()
         curses.mousemask(0)
 
@@ -554,6 +586,7 @@ def _event_loop(stdscr: curses.window, store: Store, legacy: bool) -> int:
     except (OSError, sqlite3.Error, ValueError, HandshkError) as exc:
         state.set_flash(f"Auto archive failed: {exc}")
     hits: list[tuple[int, int, int, int, int, int]] = []
+    lane_bounds: list[tuple[int, int, int, int, int]] = []
     dirty = True
 
     while True:
@@ -561,12 +594,14 @@ def _event_loop(stdscr: curses.window, store: Store, legacy: bool) -> int:
             stdscr.erase()
             max_y, _ = stdscr.getmaxyx()
             if state.view == "board":
-                hits = _draw_board(stdscr, state, colors)
+                hits, lane_bounds = _draw_board(stdscr, state, colors)
             elif state.view == "detail":
                 hits = []
+                lane_bounds = []
                 _draw_detail(stdscr, state, colors)
             else:
                 hits = []
+                lane_bounds = []
                 _draw_inbox(stdscr, state, colors)
 
             footer = state.status_msg
@@ -592,7 +627,7 @@ def _event_loop(stdscr: curses.window, store: Store, legacy: bool) -> int:
             dirty = True
             continue
 
-        mouse = _legacy_mouse(stdscr) if legacy and ch == 27 else None
+        mouse = _legacy_mouse(stdscr) if ch == 27 else None
         if ch == curses.KEY_MOUSE or mouse is not None:
             if mouse is not None:
                 mx, my, button = mouse
@@ -611,12 +646,18 @@ def _event_loop(stdscr: curses.window, store: Store, legacy: bool) -> int:
             if state.view != "board":
                 continue
             if wheel:
-                for _, _, x1, x2, ci, _ in hits:
-                    if x1 <= mx <= x2:
-                        state.move_col(ci - state.col)
-                        state.move_row(wheel)
-                        dirty = True
+                target_ci = None
+                for y1, y2, x1, x2, ci in lane_bounds:
+                    if y1 <= my <= y2 and x1 <= mx <= x2:
+                        target_ci = ci
                         break
+                if target_ci is None:
+                    for _, _, x1, x2, ci in lane_bounds:
+                        if x1 <= mx <= x2:
+                            target_ci = ci
+                            break
+                if target_ci is not None and state.scroll_col(target_ci, wheel):
+                    dirty = True
                 continue
             if bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_DOUBLE_CLICKED):
                 for y1, y2, x1, x2, ci, ri in hits:
@@ -624,6 +665,7 @@ def _event_loop(stdscr: curses.window, store: Store, legacy: bool) -> int:
                         already = ci == state.col and ri == state.row
                         state.move_col(ci - state.col)
                         state.row = ri
+                        state.follow_selection = True
                         if already or (bstate & curses.BUTTON1_DOUBLE_CLICKED):
                             state.view = "detail"
                         dirty = True
