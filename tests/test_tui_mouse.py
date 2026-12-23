@@ -83,9 +83,23 @@ class MouseTests(unittest.TestCase):
             self.assertEqual(pointer.read(self.win, c.KEY_MOUSE), -1)
             self.assertEqual(pointer.read(self.win, c.KEY_MOUSE), -1)
         for report, expected in [("[<0;2;3M", (1, 2, 0)), ("[<0;2;3m", -1),
-                                 ("[<65;9;3M", (8, 2, 1))]:
+                                 ("[<65;9;3M", (8, 2, 1)), ("[<72;9;3M", (8, 2, -1))]:
             self.win.getch.side_effect = map(ord, report)
             self.assertEqual(pointer.read(self.win, 27), expected)
+
+    def test_macos_mouse_modes_restore_on_exit(self):
+        output = Mock()
+        output.isatty.return_value = True
+        with patch.object(tui.sys, "platform", "darwin"), patch.object(tui.sys, "stdout", output), \
+             patch.object(tui.curses, "mousemask") as mousemask, \
+             patch.object(tui, "_event_loop", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                tui._run_curses(self.win, self.store)
+
+        mousemask.assert_not_called()
+        self.win.refresh.assert_called_once()
+        sequences = "".join(call.args[0] for call in output.write.call_args_list)
+        self.assertEqual(sequences, "\033[?1007h\033[?1006h\033[?1002h\033[?1002l\033[?1006l\033[?1007l")
 
     def test_mouse_event_loop(self):
         c = tui.curses

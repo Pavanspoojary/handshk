@@ -45,10 +45,12 @@ class Pointer:
             if not flags & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_DOUBLE_CLICKED):
                 return -1
         elif key in (27, "\x1b"):
-            report = _legacy_mouse(win)
+            report = _sgr_mouse(win)
             if report is None:
                 return 27
             x, y, button = report
+            # Shift, Meta, and Control are flags added to the button number.
+            button &= ~28
             if button in (64, 65):
                 return x, y, -1 if button == 64 else 1
             if button != 0:
@@ -762,8 +764,8 @@ def _settings(win, state, colors):
         win.timeout(1500)
 
 
-def _legacy_mouse(win):
-    """Decode SGR reports on macOS curses builds without BUTTON5_PRESSED."""
+def _sgr_mouse(win):
+    """Decode SGR reports that curses leaves in the input stream."""
     win.timeout(35)
     try:
         first = win.getch()
@@ -792,18 +794,26 @@ def _legacy_mouse(win):
 
 
 def _run_curses(stdscr: curses.window, store: Store) -> int:
-    curses.mousemask(curses.ALL_MOUSE_EVENTS)
-    # Lock mouse/trackpad wheel reporting inside the app so upward scroll never leaks to scrollback.
-    if sys.stdout.isatty():
-        sys.stdout.write("\033[?1000h\033[?1006h")
-        sys.stdout.flush()
+    # The system curses on macOS can negotiate legacy mouse mode and drop wheel-down.
+    tty = sys.stdout.isatty()
+    manual_mouse = sys.platform == "darwin" and tty
+    if not manual_mouse:
+        curses.mousemask(curses.ALL_MOUSE_EVENTS)
     try:
+        if manual_mouse:
+            stdscr.refresh()
+            # Send wheel input as cursor keys when the terminal permits alternate scrolling.
+            print("\033[?1007h\033[?1006h\033[?1002h", end="", flush=True)
+        elif tty:
+            print("\033[?1000h\033[?1006h", end="", flush=True)
         return _event_loop(stdscr, store)
     finally:
-        if sys.stdout.isatty():
-            sys.stdout.write("\033[?1006l\033[?1000l")
-            sys.stdout.flush()
-        curses.mousemask(0)
+        if manual_mouse:
+            print("\033[?1002l\033[?1006l\033[?1007l", end="", flush=True)
+        else:
+            if tty:
+                print("\033[?1006l\033[?1000l", end="", flush=True)
+            curses.mousemask(0)
 
 
 def _event_loop(stdscr: curses.window, store: Store) -> int:
@@ -871,10 +881,13 @@ def _event_loop(stdscr: curses.window, store: Store) -> int:
                     state.offset += wheel
                     dirty = True
                 elif state.view == "board":
+                    column = state.col
                     for y1, y2, x1, x2, ci in lane_bounds:
                         if y1 <= my <= y2 and x1 <= mx <= x2:
-                            dirty = state.scroll_col(ci, wheel)
+                            if state.columns[ci]:
+                                column = ci
                             break
+                    dirty = state.scroll_col(column, wheel)
                 continue
             ch = _click(state, hits, lane_bounds, mx, my)
         if ch == -1:
