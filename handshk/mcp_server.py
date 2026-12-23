@@ -139,13 +139,41 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "handshk_decide",
+        "description": "Record a technical decision with rationale for session memory.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "rationale": {"type": "string"},
+                "task_id": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "commit_ref": {"type": "string"},
+                "author": {"type": "string"},
+            },
+            "required": ["title", "rationale"],
+        },
+    },
+    {
+        "name": "handshk_decisions",
+        "description": "List recorded decisions with rationale, newest first.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "limit": {"type": "integer", "default": 10},
+            },
+        },
+    },
+    {
         "name": "handshk_search",
-        "description": "Search past tasks, summaries, files, and mailbox messages (FTS5 with escaped LIKE fallback) and return only top matches.",
+        "description": "Search past tasks, summaries, files, decisions, mailbox messages, and archived JSONL with source labels and deduplication.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
                 "limit": {"type": "integer", "default": 5},
+                "include_archive": {"type": "boolean", "default": False},
             },
             "required": ["query"],
         },
@@ -323,10 +351,42 @@ def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
             limit=_optional_int(args, "limit", 20),
             include_completed=bool(args.get("include_completed", False)),
         )
+    if name == "handshk_decide":
+        files = args.get("files")
+        if files is not None and (
+            not isinstance(files, list) or not all(isinstance(x, str) for x in files)
+        ):
+            raise ValueError("'files' must be an array of strings")
+        task_id = args.get("task_id")
+        if task_id is not None and not isinstance(task_id, str):
+            raise ValueError("'task_id' must be a string")
+        commit_raw = args.get("commit_ref")
+        if commit_raw is not None and not isinstance(commit_raw, str):
+            raise ValueError("'commit_ref' must be a string")
+        author = args.get("author", "")
+        if not isinstance(author, str):
+            raise ValueError("'author' must be a string")
+        return store.add_decision(
+            title=_require_str(args, "title"),
+            rationale=_require_str(args, "rationale"),
+            task_id=task_id,
+            files=files,
+            commit_ref=commit_raw or head_short(store.root),
+            author=author,
+        )
+    if name == "handshk_decisions":
+        task_id = args.get("task_id")
+        if task_id is not None and not isinstance(task_id, str):
+            raise ValueError("'task_id' must be a string")
+        return store.list_decisions(
+            limit=_optional_int(args, "limit", 10),
+            task_id=task_id,
+        )
     if name == "handshk_search":
         return store.search(
             query=_require_str(args, "query"),
             limit=_optional_int(args, "limit", 5),
+            include_archive=bool(args.get("include_archive", False)),
         )
     raise HandshkError(f"Unknown tool: {name}")
 
