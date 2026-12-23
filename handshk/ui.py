@@ -312,31 +312,31 @@ def _card_box_lines(task: dict[str, Any], style_key: str, inner_w: int, pal: Pal
 
 
 def _allocate_column_widths(usable: int, counts: list[int], gutter: int = 1) -> list[int]:
-    """Allocate board width dynamically so populated columns expand cleanly."""
+    """Allocate board width proportionally so populated columns get extra room without stretching."""
     n = len(counts)
     if n == 0:
         return []
     avail = max(n, usable - gutter * (n - 1))
-    empty = [i for i, c in enumerate(counts) if c == 0]
-    filled = [i for i, c in enumerate(counts) if c > 0]
-    widths = [0] * n
-    if not empty or not filled:
-        base, rem = divmod(avail, n)
-        for i in range(n):
-            widths[i] = base + (1 if i < rem else 0)
-        return widths
-    min_empty = max(14, min(20, avail // (n + 2)))
-    if min_empty * len(empty) + 22 * len(filled) > avail:
-        base, rem = divmod(avail, n)
-        for i in range(n):
-            widths[i] = base + (1 if i < rem else 0)
-        return widths
-    for i in empty:
-        widths[i] = min_empty
-    remaining = avail - min_empty * len(empty)
-    base, rem = divmod(remaining, len(filled))
-    for idx, col_i in enumerate(filled):
-        widths[col_i] = base + (1 if idx < rem else 0)
+    has_empty = any(c == 0 for c in counts)
+    has_filled = any(c > 0 for c in counts)
+    if not has_empty or not has_filled or avail < n * 21:
+        weights = [1.0] * n
+    else:
+        weights = [1.5 if c > 0 else 1.0 for c in counts]
+    total_w = sum(weights)
+    raw = [(w / total_w) * avail for w in weights]
+    widths = [max(1, int(x)) for x in raw]
+    diff = avail - sum(widths)
+    order = sorted(range(n), key=lambda i: raw[i] - int(raw[i]), reverse=True)
+    idx = 0
+    step = 1 if diff > 0 else -1
+    for _ in range(abs(diff)):
+        target = order[idx % n]
+        if step < 0 and widths[target] <= 1:
+            idx += 1
+            continue
+        widths[target] += step
+        idx += 1
     return widths
 
 
