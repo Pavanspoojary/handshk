@@ -186,6 +186,7 @@ def _lane(
     framed,
     *,
     follow_selection: bool = True,
+    display_start: float | None = None,
 ):
     label, style, glyph = COL_META[ci]
     room = height - (2 if framed else 1)
@@ -200,6 +201,15 @@ def _lane(
         [card_h] * len(items), room,
         min(scroll[ci], max(0, len(items) - capacity)), win_selected, gap)
     scroll[ci] = start
+    pitch = card_h + gap
+    available = room
+    skipped_lines = 0
+    if display_start is not None and room > 0 and items:
+        # Keep the header and footer fixed while clipping cards to the viewport.
+        offset = round(max(0, min(display_start, len(items) - capacity)) * pitch)
+        start, skipped_lines = divmod(offset, pitch)
+        available = min(room, capacity * pitch - gap)
+        end = min(len(items), start + (skipped_lines + available + pitch - 1) // pitch)
     title = f"{glyph} {label} ({total})"
     if start or end < total:
         short = "ACTIVE" if ci == 2 else label
@@ -216,9 +226,12 @@ def _lane(
     for ri in range(start, end):
         if ri > start and gap:
             rows.append([("dim", edge + " " * (width - 2 * len(edge)) + edge)])
-        top = y + len(rows)
+        top = y + len(rows) - skipped_lines
         inset = 2 if framed else 1
-        hits.append((top, top + card_h - 1, x + inset, x + width - 1 - inset, ci, ri))
+        visible_top = max(y + 1, top)
+        visible_bottom = min(y + available, top + card_h - 1)
+        if visible_top <= visible_bottom:
+            hits.append((visible_top, visible_bottom, x + inset, x + width - 1 - inset, ci, ri))
         border = "selected_border" if ri == selected else "dim"
         if boxed:
             rows.append([("dim", "│ "), (border, "╭" + "─" * (body + 2) + "╮"), ("dim", " │")])
@@ -228,6 +241,8 @@ def _lane(
             rows.append([("dim", edge + " "), *line, ("dim", " " + edge)])
         if boxed:
             rows.append([("dim", "│ "), (border, "╰" + "─" * (body + 2) + "╯"), ("dim", " │")])
+    if display_start is not None:
+        rows[1:] = rows[1 + skipped_lines:1 + skipped_lines + available]
     if framed:
         blank = [("dim", "│" + " " * (width - 2) + "│")]
         rows.extend([blank] * (height - len(rows) - 1))
@@ -265,6 +280,7 @@ def layout_with_lanes(
     scroll=None,
     query="",
     follow_selection: bool = True,
+    display_scroll=None,
 ):
     """Return (rows, hits, lanes) where each lane is (y1, y2, x1, x2, col_idx)."""
     width, height = max(1, width), max(1, height)
@@ -335,7 +351,8 @@ def layout_with_lanes(
             focus = selected[1] if interactive and selected[0] == ci else None
             panel, bounds = _lane(ci, columns[ci], totals[ci], w, budget,
                                   focus, scroll, x, lane_top, budget >= 4,
-                                  follow_selection=follow_selection)
+                                  follow_selection=follow_selection,
+                                  display_start=display_scroll.get(ci) if display_scroll else None)
             panels.append(panel)
             hits.extend(bounds)
             lane_bounds.append((lane_top, lane_top + budget - 1, x, x + w - 1, ci))

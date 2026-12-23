@@ -24,6 +24,7 @@ from .board import (
 
 
 PAGE = 50
+SCROLL_DURATION = 0.09
 
 
 @dataclass
@@ -355,12 +356,12 @@ def _prompt(stdscr: curses.window, pointer: Pointer, label: str, initial: str = 
         stdscr.timeout(1500)
 
 
-def _draw_board(stdscr, state: TuiState, colors: dict[str, int]):
+def _draw_board(stdscr, state: TuiState, colors: dict[str, int], display_scroll=None):
     height, width = stdscr.getmaxyx()
     rows, hits, lanes = layout_with_lanes(
         state.columns, state.unread, state.counts, width - 1, height - 1 - bool(state.status_msg or state.query),
         selected=(state.col, state.row), scroll=state.col_scroll,
-        query=state.query, follow_selection=state.follow_selection,
+        query=state.query, follow_selection=state.follow_selection, display_scroll=display_scroll,
     )
     if lanes:
         top, bottom = lanes[0][:2]
@@ -834,14 +835,29 @@ def _event_loop(stdscr: curses.window, store: Store) -> int:
     hits: list[tuple[int, int, int, int, int, int]] = []
     lane_bounds: list[tuple[int, int, int, int, int]] = []
     dirty = True
+    scroll_motion: dict[int, tuple[float, float]] = {}
+    displayed_scroll: dict[int, float] = {}
+    next_frame = 0.0
 
     while True:
+        now = time.monotonic()
+        if scroll_motion and now >= next_frame:
+            dirty = True
         if dirty:
             stdscr.erase()
             state.targets.clear()
             hits, lane_bounds = [], []
             if state.view == "board":
-                hits, lane_bounds = _draw_board(stdscr, state, colors)
+                displayed_scroll.clear()
+                for column, (start, started_at) in list(scroll_motion.items()):
+                    fraction = (now - started_at) / SCROLL_DURATION
+                    target = state.col_scroll[column]
+                    if fraction >= 1 or start == target:
+                        del scroll_motion[column]
+                    else:
+                        displayed_scroll[column] = start + (target - start) * fraction
+                hits, lane_bounds = _draw_board(stdscr, state, colors, displayed_scroll)
+                next_frame = now + 0.016
             elif state.view == "detail":
                 _draw_detail(stdscr, state, colors)
             elif state.view in ("files", "message"):
@@ -853,16 +869,20 @@ def _event_loop(stdscr: curses.window, store: Store) -> int:
             dirty = False
 
         try:
+            stdscr.timeout(16 if scroll_motion else 1500)
             ch = stdscr.getch()
         except KeyboardInterrupt:
             return 0
 
         if ch == -1:
+            if scroll_motion:
+                continue
             if state.refresh_if_changed():
                 dirty = True
             continue
 
         if ch == curses.KEY_RESIZE:
+            scroll_motion.clear()
             state.footer_page = 0
             dirty = True
             continue
@@ -887,11 +907,17 @@ def _event_loop(stdscr: curses.window, store: Store) -> int:
                             if state.columns[ci]:
                                 column = ci
                             break
-                    dirty = state.scroll_col(column, wheel)
+                    start = displayed_scroll.get(column, state.col_scroll[column])
+                    if state.scroll_col(column, wheel):
+                        scroll_motion[column] = (start, time.monotonic())
+                        dirty = True
                 continue
             ch = _click(state, hits, lane_bounds, mx, my)
         if ch == -1:
             continue
+        if scroll_motion:
+            scroll_motion.clear()
+            dirty = True
         if ch == ord(">"):
             state.pointer.last = None
             state.footer_page += 1

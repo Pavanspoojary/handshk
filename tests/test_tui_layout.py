@@ -25,6 +25,30 @@ def _make_task(tid: str, status: str = "done", title: str = "Sample task title")
 
 
 class ResponsiveLayoutTests(unittest.TestCase):
+    def test_wheel_animation_moves_each_lane_by_one_line_with_matching_click_bounds(self):
+        columns = [[_make_task(f"hs-{lane * 20 + i}") for i in range(12)] for lane in range(4)]
+        counts = dict(ready=12, open=24, in_progress=12, done=12, unread=0)
+        for lane in range(4):
+            with self.subTest(lane=lane):
+                scroll = [0] * 4
+                _, original, lanes = layout_with_lanes(
+                    columns, [], counts, 140, 24, selected=(0, 0), scroll=scroll,
+                )
+                scroll[lane] = 1
+                rows, middle, _ = layout_with_lanes(
+                    columns, [], counts, 140, 24, selected=(0, 0), scroll=scroll,
+                    follow_selection=False, display_scroll={lane: 1 / 6},
+                )
+                self.assertEqual(scroll[lane], 1)
+                self.assertEqual([h for h in middle if h[4] != lane],
+                                 [h for h in original if h[4] != lane])
+                first, second = [h for h in middle if h[4] == lane][:2]
+                self.assertEqual(first[0], lanes[lane][0] + 1)
+                self.assertEqual(second[0], next(h[0] for h in original if h[-2:] == (lane, 1)) - 1)
+                self.assertTrue(all(lanes[lane][0] < h[0] <= h[1] < lanes[lane][1]
+                                    for h in middle if h[4] == lane))
+                self.assertEqual(len(rows), 24)
+
     def test_tui_column_widths_fill_exact_terminal_width(self) -> None:
         for usable in (72, 80, 100, 120, 160, 198):
             for counts in ([0, 0, 0, 14], [2, 0, 2, 10], [1, 1, 1, 1], [0, 0, 0, 0]):
