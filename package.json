@@ -1,6 +1,6 @@
 {
   "name": "handshk",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "description": "Minimal, low-token task graph and handoff mailbox for coding agents.",
   "license": "MIT",
   "bin": {
