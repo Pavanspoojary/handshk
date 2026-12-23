@@ -90,13 +90,45 @@ def format_message_line(msg: dict[str, Any], pal: Palette, indent: str = "  ") -
     return f"{indent}{header}: {msg['body']}"
 
 
+def format_review_line(rev: dict[str, Any], pal: Palette, indent: str = "  ") -> str:
+    status_tag = f"[{rev['status']}]"
+    styled = pal.warn(status_tag) if rev["status"] == "pending" else pal.ok(status_tag)
+    title = f" {rev['task_title']}" if rev.get("task_title") else ""
+    note = f": {rev['note']}" if rev.get("note") else ""
+    return f"{indent}#{rev['id']} {styled} {rev['task_id']}{title} ({rev['requester']}->{rev['reviewer']}){note}"
+
+
+def format_handoff_line(h: dict[str, Any], pal: Palette, indent: str = "  ") -> str:
+    ref = f" ({h['task_id']})" if h.get("task_id") else ""
+    stale_tag = f" {pal.warn('STALE')}" if h.get("stale") else ""
+    outcome = f" [{h['review_outcome']}]" if h.get("review_outcome") else ""
+    return (
+        f"{indent}#{h['id']} [{h['stage']}]{outcome}{stale_tag} "
+        f"{h['sender']}->{h['recipient']}{ref} ({h['age_hours']}h): {h['body']}"
+    )
+
+
 def format_prime(brief: dict[str, Any], diff: str, pal: Palette) -> str:
     c = brief["counts"]
     summary = (
         f"ready:{c['ready']} active:{c['in_progress']} open:{c['open']} "
         f"done:{c['done']} unread:{c['unread']}"
     )
-    lines = [f"{pal.bold('HANDSHK')} | {summary}"]
+    agent_tag = f" @{brief['agent']}" if brief.get("agent") else ""
+    lines = [f"{pal.bold('HANDSHK')} | {summary}{agent_tag}"]
+    if brief.get("owned"):
+        lines.append(pal.bold("OWNED:"))
+        lines.extend(format_task_line(t, pal) for t in brief["owned"])
+    if brief.get("pending_reviews"):
+        lines.append(pal.bold("PENDING REVIEWS:"))
+        lines.extend(format_review_line(r, pal) for r in brief["pending_reviews"])
+    if brief.get("stale_handoffs"):
+        lines.append(pal.bold("STALE HANDOFFS:"))
+        lines.extend(format_handoff_line(h, pal) for h in brief["stale_handoffs"])
+    if brief.get("next_actions"):
+        lines.append(pal.bold("NEXT ACTIONS:"))
+        for act in brief["next_actions"]:
+            lines.append(f"  - {act}")
     if brief["active"]:
         lines.append(pal.bold("ACTIVE:"))
         lines.extend(format_task_line(t, pal) for t in brief["active"])
