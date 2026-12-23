@@ -136,7 +136,7 @@ such as `4–9/140` shows your place. Resizing keeps the selected task visible.
 |---|---|
 | Click a lane header or tab | Focus that lane |
 | `Arrows` / `h j k l` | Move across columns, scroll cards, or navigate mailbox |
-| Wheel / Page Up / Page Down | Move within the hovered or focused lane |
+| Wheel / Page Up / Page Down | Scroll the hovered lane, or the focused lane when hovering over an empty lane or outside the lanes |
 | `/` | Search Done and the archive by title, ID or commit. Esc clears the filter. |
 | `s` | Open archive settings |
 | `Enter` / Single click | Open a task or mailbox message |
@@ -156,9 +156,11 @@ Use **Back** to return to your place. Type into prompts, then click **OK**
 or **Cancel**. Archive settings support clicks too. Manual archiving
 still requires typing `yes`.
 
-On supported terminals the board uses the alternate screen and captures
-wheel events. Quit to restore your shell. Terminal settings and modifier
-keys can still expose shell scrollback. Handshk never clears shell history.
+The board opens on the terminal's alternate screen. On macOS Terminal, keep
+**View → Allow Mouse Reporting** checked to send clicks and wheel gestures
+to Handshk. If clicks highlight text or scrolling shows earlier commands,
+check that setting in the affected Terminal window. Quit Handshk to return
+to your shell.
 
 ### Archive settings
 
