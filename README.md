@@ -165,6 +165,7 @@ Every command supports `--json`. Colors disable automatically when piped, with `
 | Command | Purpose |
 |---|---|
 | `handshk` / `handshake` | Render Kanban board (or setup hint if uninitialized) |
+| `handshk dashboard [paths...] [--watch]` | Monitor owners, blockers, file overlaps and unread reviews across local boards |
 | `handshk board [--width <cols>]` | Static 4-column board (stacks cleanly below 72 cols) |
 | `handshk ui` *(alias: `tui`)* | Interactive Kanban TUI with per-column scrolling |
 | `handshk show <id>` | Full task record, blockers, dependents, and messages |
@@ -271,3 +272,27 @@ branch and starting commit when available. Retrying keeps that snapshot,
 release clears it, and close records the finishing commit as before. Older
 clients ignore the extra table. Use the same version across worktrees to keep
 claim metadata and archives consistent.
+
+## Monitor local projects
+
+```sh
+handshk dashboard
+handshk dashboard . ../another-project --watch
+handshk dashboard . ../another-project --json
+```
+
+The dashboard reads each distinct board once per refresh, without claiming
+tasks or acknowledging mail. It groups task IDs by source project. Watch mode
+redraws every two seconds in a terminal until Ctrl+C. Use `--limit 5` to trim
+each section. Counts cover the entire current board. JSON returns the full
+active, blocked, ready and unread review lists. Both views show up to three
+recent completions. Archived records are outside these counts.
+
+- Active rows show the owner, starting Git context when available and last
+  task update in UTC. This timestamp cannot establish whether an agent is online.
+- Unread reviews show message previews. Reading a message removes it from this
+  list regardless of the review outcome.
+- Waiting rows identify outstanding blocker IDs.
+- Ready tasks marked **disjoint** form a suggested parallel batch. In queue
+  order, each plan must avoid declared active files and previously selected
+  plans. Missing paths stay unknown. Check for dependencies outside the board.

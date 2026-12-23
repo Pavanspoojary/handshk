@@ -239,6 +239,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
     sub = parser.add_subparsers(dest="command")
 
+    dash = sub.add_parser("dashboard", help="Inspect activity across local boards")
+    dash.add_argument("paths", type=Path, nargs="*", help="Project directories (default: current)")
+    dash.add_argument("--limit", type=int, default=8, help="Rows per section in terminal output")
+    mode = dash.add_mutually_exclusive_group()
+    mode.add_argument("--watch", action="store_true", help="Refresh every two seconds")
+    mode.add_argument("--json", action="store_true", help="Full snapshots without display limits")
+
     p_board = sub.add_parser("board", help="Display visual Kanban board in the terminal")
     p_board.add_argument("--width", type=int, default=None, help="Override terminal width")
     p_board.add_argument("--limit", type=int, default=40, help="Max tasks loaded onto board")
@@ -375,6 +382,29 @@ def main(argv: list[str] | None = None) -> int:
                 unread = store.inbox(include_read=False, ack=False, limit=5)
                 print(format_board(tasks, unread, store.counts(), pal=pal))
             return 0
+
+        if args.command == "dashboard":
+            import time
+            from .dashboard import dashboard, render
+
+            if args.limit < 1:
+                raise HandshkError("--limit must be positive")
+            if args.watch and not sys.stdout.isatty():
+                raise HandshkError("--watch requires a terminal")
+            try:
+                while True:
+                    boards = dashboard(args.paths)
+                    if args.json:
+                        _print_json(boards)
+                        return 0
+                    width = shutil.get_terminal_size().columns
+                    output = "\n\n".join(render(b, pal, args.limit, width) for b in boards)
+                    print(("\033[2J\033[H" if args.watch else "") + output, flush=True)
+                    if not args.watch:
+                        return 0
+                    time.sleep(2)
+            except KeyboardInterrupt:
+                return 0
 
         if args.command == "init":
             store, created = Store.init(share_from=args.share_from)
