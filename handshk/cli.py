@@ -25,6 +25,7 @@ from .updater import maybe_auto_update
 from .ui import (
     Palette,
     format_board,
+    format_decision_line,
     format_handoff_line,
     format_log,
     format_message_line,
@@ -297,10 +298,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--limit", type=int, default=10)
     p_log.add_argument("--json", action="store_true")
 
-    p_search = sub.add_parser("search", help="Search tasks and messages (FTS5 with escaped LIKE fallback)")
+    p_search = sub.add_parser("search", help="Search tasks, messages, decisions, and optionally archive")
     p_search.add_argument("query")
     p_search.add_argument("--limit", type=int, default=5)
+    p_search.add_argument("--include-archive", dest="include_archive", action="store_true", help="Also search archive.jsonl with source labels")
     p_search.add_argument("--json", action="store_true")
+
+    p_decide = sub.add_parser("decide", help="Record a decision with rationale")
+    p_decide.add_argument("title")
+    p_decide.add_argument("--rationale", required=True, help="Why this decision was made")
+    p_decide.add_argument("--task", dest="task_id", default=None)
+    p_decide.add_argument("--files", default="", help="Comma-separated related files")
+    p_decide.add_argument("--commit", dest="commit_ref", default="", help="Commit SHA (auto if omitted)")
+    p_decide.add_argument("--as", dest="author", default="", help="Author agent name")
+    p_decide.add_argument("--json", action="store_true")
+
+    p_decisions = sub.add_parser("decisions", help="List recorded decisions")
+    p_decisions.add_argument("--task", dest="task_id", default=None)
+    p_decisions.add_argument("--limit", type=int, default=10)
+    p_decisions.add_argument("--json", action="store_true")
 
     p_archive = sub.add_parser("archive", help="Archive old closed tasks and read messages to JSONL")
     p_archive.add_argument("--days", type=int, default=30, help="Archive items older than N days")
@@ -571,26 +587,65 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if args.command == "search":
-                hits = store.search(args.query, limit=args.limit)
+                hits = store.search(
+                    args.query,
+                    limit=args.limit,
+                    include_archive=args.include_archive,
+                )
+                decs = hits.get("decisions", [])
                 if args.json:
                     _print_json(hits)
-                elif not hits["tasks"] and not hits["messages"]:
+                elif not hits["tasks"] and not hits["messages"] and not decs:
                     print(f"No matches for '{args.query}'.")
                 else:
+                    skipped = hits.get("archive_skipped", 0)
+                    skip_txt = f", skipped:{skipped}" if skipped else ""
                     print(
                         f"{pal.bold('SEARCH')}  '{args.query}'  "
-                        f"{pal.dim('(' + hits['engine'] + ', ' + str(len(hits['tasks'])) + ' tasks, ' + str(len(hits['messages'])) + ' messages)')}"
+                        f"{pal.dim('(' + hits['engine'] + ', ' + str(len(hits['tasks'])) + ' tasks, ' + str(len(hits['messages'])) + ' messages, ' + str(len(decs)) + ' decisions' + skip_txt + ')')}"
                     )
                     if hits["tasks"]:
                         print(pal.bold("TASKS:"))
                         for t in hits["tasks"]:
-                            print(format_task_line(t, pal))
+                            src = pal.dim(f"[{t.get('source', 'live')}]")
+                            print(f"{format_task_line(t, pal)} {src}")
                             if t.get("summary"):
                                 print(f"    {pal.dim(t['summary'].replace(chr(10), ' ')[:120])}")
+                    if decs:
+                        print(pal.bold("DECISIONS:"))
+                        for d in decs:
+                            print(format_decision_line(d, pal))
                     if hits["messages"]:
                         print(pal.bold("MESSAGES:"))
                         for m in hits["messages"]:
-                            print(format_message_line(m, pal))
+                            src = pal.dim(f"[{m.get('source', 'live')}]")
+                            print(f"{format_message_line(m, pal)} {src}")
+                return 0
+
+            if args.command == "decide":
+                commit_ref = args.commit_ref or head_short(store.root)
+                dec = store.add_decision(
+                    title=args.title,
+                    rationale=args.rationale,
+                    task_id=args.task_id,
+                    files=_split_csv(args.files),
+                    commit_ref=commit_ref,
+                    author=args.author,
+                )
+                if args.json:
+                    _print_json(dec)
+                else:
+                    print(format_decision_line(dec, pal, indent=""))
+                return 0
+
+            if args.command == "decisions":
+                decs = store.list_decisions(limit=args.limit, task_id=args.task_id)
+                if args.json:
+                    _print_json(decs)
+                elif not decs:
+                    print("No decisions recorded.")
+                else:
+                    print("\n".join(format_decision_line(d, pal, indent="") for d in decs))
                 return 0
 
             if args.command == "archive":
