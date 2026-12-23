@@ -271,9 +271,48 @@ def _prompt(stdscr: curses.window, label: str, initial: str = "") -> str | None:
         stdscr.timeout(1500)
 
 
-def _card_layout(task: dict[str, Any], body_w: int) -> tuple[list[str], str, int]:
+def compute_column_widths(
+    usable: int,
+    counts: list[int],
+    gutter: int = 1,
+) -> list[int]:
+    """Allocate terminal width dynamically so populated columns get more room."""
+    n = len(counts)
+    if n == 0:
+        return []
+    avail = max(n, usable - gutter * (n - 1))
+    empty = [i for i, c in enumerate(counts) if c == 0]
+    filled = [i for i, c in enumerate(counts) if c > 0]
+
+    widths = [0] * n
+    if not empty or not filled:
+        base, rem = divmod(avail, n)
+        for i in range(n):
+            widths[i] = base + (1 if i < rem else 0)
+        return widths
+
+    # Keep empty columns compact but readable; give surplus width to active columns.
+    min_empty = max(14, min(20, avail // (n + 2)))
+    if min_empty * len(empty) + 22 * len(filled) > avail:
+        base, rem = divmod(avail, n)
+        for i in range(n):
+            widths[i] = base + (1 if i < rem else 0)
+        return widths
+
+    for i in empty:
+        widths[i] = min_empty
+    remaining = avail - min_empty * len(empty)
+    base, rem = divmod(remaining, len(filled))
+    for idx, col_i in enumerate(filled):
+        widths[col_i] = base + (1 if idx < rem else 0)
+    return widths
+
+
+def _card_layout(task: dict[str, Any], body_w: int, max_title_lines: int = 2) -> tuple[list[str], str, int]:
     """Return (wrapped_title_lines, meta_line, card_height) for a task card."""
-    title_lines = textwrap.wrap(task["title"], width=max(8, body_w))[:2] or [""]
+    title_lines = textwrap.wrap(task["title"], width=max(8, body_w))[:max_title_lines] or [""]
+    if len(title_lines) == max_title_lines and len(task["title"]) > sum(len(ln) for ln in title_lines) + max_title_lines:
+        title_lines[-1] = _clip(title_lines[-1], max(8, body_w))
     meta = ""
     if task.get("owner") and task["status"] == "in_progress":
         meta = f"@{task['owner']}"
@@ -319,17 +358,90 @@ def compute_visible_window(
     return start, end
 
 
+def _draw_compact_board(
+    stdscr: curses.window,
+    state: TuiState,
+    colors: dict[str, int],
+    max_y: int,
+    max_x: int,
+) -> list[tuple[int, int, int, int, int, int]]:
+    """Single-column tabbed board for narrow terminals (< 72 cols)."""
+    hits: list[tuple[int, int, int, int, int, int]] = []
+    tab_x = 1
+    for ci, (label, key, glyph) in enumerate(COL_META):
+        short = "PROG" if key == "in_progress" else label.split()[0]
+        tab = f" {glyph}{short}:{len(state.columns[ci])} "
+        active = ci == state.col
+        attr = (colors[key] | curses.A_REVERSE) if active else colors["dim"]
+        if tab_x + len(tab) < max_x:
+            _safe_addstr(stdscr, 2, tab_x, tab, attr)
+        tab_x += len(tab) + 1
+
+    board_x = 1
+    board_top = 3
+    board_w = max(20, max_x - 2)
+    mb_h = 3 if max_y >= 16 else 0
+    board_h = max(6, max_y - board_top - mb_h - 1)
+    board_bottom = board_top + board_h
+    label, key, glyph = COL_META[state.col]
+    items = state.columns[state.col]
+    _draw_box(stdscr, board_top, board_x, board_h, board_w, colors[key], title=f"{glyph} {label} ({len(items)})", title_attr=colors[key])
+
+    y = board_top + 1
+    card_w = board_w - 4
+    body_w = max(8, card_w - 4)
+    if not items:
+        _safe_addstr(stdscr, y + 1, board_x + 2, "no tasks".center(card_w), colors["dim"])
+    else:
+        layouts = [_card_layout(task, body_w, max_title_lines=2) for task in items]
+        heights = [layout[2] for layout in layouts]
+        available_h = max(1, (board_bottom - 2) - y)
+        prev_start = state.col_scroll[state.col] if state.col < len(state.col_scroll) else 0
+        start, end = compute_visible_window(heights, available_h, prev_start, state.row)
+        if state.col < len(state.col_scroll):
+            state.col_scroll[state.col] = start
+        for ri in range(start, end):
+            task = items[ri]
+            title_lines, meta, card_h = layouts[ri]
+            selected = ri == state.row
+            edge_attr = colors["selected_border"] if selected else colors[key]
+            _draw_box(stdscr, y, board_x + 2, card_h, card_w, edge_attr)
+            marker = "▸ " if selected else ""
+            id_text = f"{marker}{task['id']}"
+            prio_text = f"P{task['priority']}"
+            gap = max(1, body_w - len(id_text) - len(prio_text))
+            _safe_addstr(stdscr, y + 1, board_x + 4, _clip(id_text, body_w - len(prio_text) - 1), (colors["selected_border"] | curses.A_REVERSE) if selected else colors["header"])
+            _safe_addstr(stdscr, y + 1, board_x + 4 + min(body_w - len(prio_text), len(id_text) + gap), prio_text, colors["alert"] if task["priority"] == 1 else colors["dim"])
+            for offset, ln in enumerate(title_lines):
+                _safe_addstr(stdscr, y + 2 + offset, board_x + 4, _clip(ln, body_w), curses.A_BOLD if selected else 0)
+            if meta:
+                _safe_addstr(stdscr, y + 2 + len(title_lines), board_x + 4, _clip(meta, body_w), colors["dim"])
+            hits.append((y, y + card_h - 1, board_x + 2, board_x + 2 + card_w - 1, state.col, ri))
+            y += card_h + 1
+        if end < len(items):
+            _safe_addstr(stdscr, board_bottom - 2, board_x + 2, f"+{len(items) - end} more".center(card_w), colors["dim"])
+
+    if mb_h >= 3:
+        mb_attr = colors.get("mailbox_unread", colors["header"]) if state.unread else colors["dim"]
+        mb_title = f"MAILBOX ({len(state.unread)}) [i]" if state.unread else "MAILBOX [i]"
+        _draw_box(stdscr, board_bottom, board_x, mb_h, board_w, mb_attr, title=mb_title, title_attr=mb_attr)
+        line = state.unread[0]["body"] if state.unread else "No unread messages."
+        _safe_addstr(stdscr, board_bottom + 1, board_x + 2, _clip(line, board_w - 4), 0 if state.unread else colors["dim"])
+    return hits
+
+
 def _draw_board(
     stdscr: curses.window,
     state: TuiState,
     colors: dict[str, int],
 ) -> list[tuple[int, int, int, int, int, int]]:
-    """Draw rounded-card 4-column Kanban board. Returns clickable hit boxes."""
+    """Draw responsive rounded-card Kanban board filling the terminal width."""
     max_y, max_x = stdscr.getmaxyx()
     hits: list[tuple[int, int, int, int, int, int]] = []
     c = state.counts
     total = c.get("open", 0) + c.get("in_progress", 0) + c.get("done", 0)
-    bar = _progress_bar(c.get("done", 0), total, width=10)
+    bar_w = 12 if max_x >= 110 else (8 if max_x >= 72 else 6)
+    bar = _progress_bar(c.get("done", 0), total, width=bar_w)
     blocked_n = max(0, c.get("open", 0) - c.get("ready", 0))
     _safe_addstr(stdscr, 0, 1, "HANDSHK", colors["header"])
     _safe_addstr(
@@ -345,24 +457,43 @@ def _draw_board(
         f"unread:{c.get('unread', 0)}"
     )
     _safe_addstr(stdscr, 0, 10 + len(bar) + 2, stats, colors["dim"])
+    size_tag = f"{max_x}x{max_y}"
+    if max_x >= len(stats) + len(bar) + 24:
+        _safe_addstr(stdscr, 0, max_x - len(size_tag) - 1, size_tag, colors["dim"])
 
-    if max_x < 68 or max_y < 14:
-        _safe_addstr(stdscr, 2, 1, "Terminal too small. Resize to at least 68x14.", colors["alert"])
+    if max_x < 40 or max_y < 12:
+        _safe_addstr(stdscr, 2, 1, "Terminal too small. Resize to at least 40x12.", colors["alert"])
         return hits
+
+    if max_x < 72:
+        return _draw_compact_board(stdscr, state, colors, max_y, max_x)
 
     n_cols = len(COL_META)
     gutter = 1
-    usable = min(max_x - 2, 148)
-    col_w = max(16, (usable - gutter * (n_cols - 1)) // n_cols)
-    total_board_w = col_w * n_cols + gutter * (n_cols - 1)
     board_x = 1
-    board_top = 2
-    mb_h = 5 if state.unread and max_y >= 20 else 3
-    board_h = max(8, max_y - board_top - mb_h - 2)
+    usable = max_x - 2
+    col_widths = compute_column_widths(usable, [len(state.columns[i]) for i in range(n_cols)], gutter=gutter)
+    total_board_w = sum(col_widths) + gutter * (n_cols - 1)
+    board_top = 1
+    if state.unread:
+        if max_y >= 34 and len(state.unread) >= 3:
+            mb_h = 6
+            mb_rows = 3
+        elif max_y >= 20:
+            mb_h = 5
+            mb_rows = 2
+        else:
+            mb_h = 3
+            mb_rows = 1
+    else:
+        mb_h = 3
+        mb_rows = 0
+    board_h = max(8, max_y - board_top - mb_h - 1)
     board_bottom = board_top + board_h
 
+    x = board_x
     for ci, (label, key, glyph) in enumerate(COL_META):
-        x = board_x + ci * (col_w + gutter)
+        col_w = col_widths[ci]
         items = state.columns[ci]
         col_active = ci == state.col
         col_border_attr = colors[key] if col_active else colors["dim"]
@@ -373,18 +504,20 @@ def _draw_board(
         left = f"{glyph} {label}"
         inner = col_w - 4
         pad = max(1, inner - len(left) - len(count_str))
-        _safe_addstr(stdscr, board_top + 1, x + 2, left, colors[key] | (curses.A_UNDERLINE if col_active else 0))
-        _safe_addstr(stdscr, board_top + 1, x + 2 + len(left) + pad, count_str, colors["dim"])
+        _safe_addstr(stdscr, board_top + 1, x + 2, _clip(left, max(4, inner - len(count_str) - 1)), colors[key] | (curses.A_UNDERLINE if col_active else 0))
+        _safe_addstr(stdscr, board_top + 1, x + 2 + min(inner - len(count_str), len(left) + pad), count_str, colors["dim"])
         _safe_addstr(stdscr, board_top + 2, x, "├" + "─" * (col_w - 2) + "┤", col_border_attr)
 
         y = board_top + 3
         card_w = col_w - 4
-        body_w = card_w - 4
+        body_w = max(8, card_w - 4)
         if not items:
             _safe_addstr(stdscr, y + 1, x + 2, "no tasks".center(card_w), colors["dim"])
+            x += col_w + gutter
             continue
 
-        layouts = [_card_layout(task, body_w) for task in items]
+        title_cap = 3 if body_w >= 44 and max_y >= 28 else 2
+        layouts = [_card_layout(task, body_w, max_title_lines=title_cap) for task in items]
         heights = [layout[2] for layout in layouts]
         # Reserve 1 row at bottom inside the column for "+N more".
         available_h = max(1, (board_bottom - 2) - y)
@@ -457,18 +590,21 @@ def _draw_board(
                 f"+{len(items) - end} more".center(card_w),
                 colors["dim"],
             )
+        x += col_w + gutter
 
-    # Rounded mailbox drawer
+    # Rounded mailbox drawer aligned flush with the 4-column grid.
     mb_y = board_bottom
     mb_attr = colors.get("mailbox_unread", colors["header"]) if state.unread else colors["dim"]
+    extra_unread = max(0, len(state.unread) - mb_rows)
+    more_tag = f" (+{extra_unread} more)" if extra_unread else ""
     mb_title = (
-        f"MAILBOX ({len(state.unread)} unread) - [i] open  [m] send"
+        f"MAILBOX ({len(state.unread)} unread{more_tag}) - [i] open  [m] send"
         if state.unread
         else "MAILBOX (empty) - [i] history  [m] send"
     )
     _draw_box(stdscr, mb_y, board_x, mb_h, total_board_w, mb_attr, title=mb_title, title_attr=mb_attr)
-    if state.unread and mb_h >= 5:
-        for idx, m in enumerate(state.unread[:2]):
+    if state.unread and mb_rows >= 1:
+        for idx, m in enumerate(state.unread[:mb_rows]):
             ref = f" ({m['task_id']})" if m.get("task_id") else ""
             _safe_addstr(
                 stdscr,
@@ -482,7 +618,7 @@ def _draw_board(
             stdscr,
             mb_y + 1,
             board_x + 2,
-            "No unread messages." if not state.unread else _clip(state.unread[0]["body"], total_board_w - 4),
+            "No unread messages.",
             colors["dim"],
         )
 
@@ -728,7 +864,9 @@ def _run_curses(stdscr: curses.window, store: Store) -> int:
         if ch in (ord("q"), 27):
             if state.view != "board":
                 state.view = "board"
-                state.set_flash("Back to board.")
+                state.set_flash(
+                    "[arrows] move  [a] add  [c] claim  [d] close  [r] release  [b] block  [m] msg  [i] inbox  [Enter] open  [q] quit"
+                )
                 dirty = True
                 continue
             return 0
