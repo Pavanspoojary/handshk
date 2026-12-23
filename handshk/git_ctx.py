@@ -64,3 +64,7 @@ def worktree_repo(root: Path) -> Path | None:
         return None
     common = _run_git(root, ["rev-parse", "--git-common-dir"])
     return (root / common).resolve() if common else None
+
+
+def branch_name(root: Path) -> str:
+    return _run_git(root, ["symbolic-ref", "--short", "-q", "HEAD"]) or ""

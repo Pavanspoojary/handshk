@@ -251,3 +251,23 @@ worktree you edit, or pass its path to `handshk mcp --root`.
 Keep the source checkout in place. To detach, stop clients in the linked
 checkout, verify that its `.handshk/state.db` is a symlink, and unlink only
 that symlink. Run `handshk init` there for an independent empty board.
+
+### Plan parallel edits
+
+```sh
+handshk add "Fix parser" --files src/parser.py,tests/test_parser.py
+handshk claim hs-1 --as codex --files src/parser.py
+handshk show hs-1
+```
+
+Use exact, case-sensitive repository-relative paths without commas. MCP
+`handshk_add` and `handshk_claim` accept a `files` array. Claiming preserves
+the plan unless you supply a replacement. CLI, TUI and MCP warn about paths
+shared with active tasks. Claims still succeed. Undeclared edits, aliases and
+semantic conflicts can go undetected. Use `close --files` for actual changes.
+
+The board adds a `claim_context` table automatically. A claim captures its
+branch and starting commit when available. Retrying keeps that snapshot,
+release clears it, and close records the finishing commit as before. Older
+clients ignore the extra table. Use the same version across worktrees to keep
+claim metadata and archives consistent.

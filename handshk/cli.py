@@ -252,6 +252,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_add = sub.add_parser("add", help="Add a task with optional blockers")
     p_add.add_argument("title")
+    p_add.add_argument("--files", help="Planned repository-relative paths, comma-separated")
     p_add.add_argument("--spec", default="", help="Short goal or acceptance check")
     p_add.add_argument("--blocked-by", default="", help="Comma-separated blocker task IDs")
     p_add.add_argument("--priority", type=int, default=2, choices=[1, 2, 3])
@@ -292,6 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim = sub.add_parser("claim", help="Claim an unblocked task for an agent")
     p_claim.add_argument("task_id")
     p_claim.add_argument("--as", dest="agent", required=True)
+    p_claim.add_argument("--files", help="Set or replace planned paths, comma-separated")
     p_claim.add_argument("--json", action="store_true")
 
     p_release = sub.add_parser("release", help="Release a claimed task back to open")
@@ -454,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
                 task = store.add_task(
                     args.title,
                     spec=args.spec,
+                    files=_split_csv(args.files),
                     blocked_by=_split_csv(args.blocked_by),
                     priority=args.priority,
                 )
@@ -546,11 +549,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if args.command == "claim":
-                task = store.claim_task(args.task_id, agent=args.agent)
+                task = store.claim_task(args.task_id, agent=args.agent,
+                                        files=_split_csv(args.files) if args.files is not None else None)
                 if args.json:
                     _print_json(task)
                 else:
                     print(f"Claimed {pal.bold(task['id'])} as {task['owner']}: {task['title']}")
+                    for other in task.get("overlaps", []):
+                        print(pal.warn(f"Overlap with {other['id']} @{other['owner']}: "
+                                       f"{', '.join(other['files'])}"), file=sys.stderr)
                 return 0
 
             if args.command == "release":

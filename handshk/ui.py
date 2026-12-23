@@ -138,6 +138,8 @@ def format_task_detail(task: dict[str, Any], pal: Palette) -> str:
         lines.append(f"Blocks:     {', '.join(task['blocks'])}")
     if task.get("summary"):
         lines.append(f"Summary:    {task['summary']}")
+    if task.get("branch") or task.get("start_commit"):
+        lines.append(f"Claimed on: {task['branch'] or 'detached'} @ {task['start_commit'] or 'unborn'}")
     if task.get("files"):
         lines.append(f"Files:      {', '.join(task['files'])}")
     if task.get("commit_ref"):

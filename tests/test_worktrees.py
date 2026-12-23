@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 
+from handshk.mcp_server import dispatch_tool
 from handshk.store import Store, HandshkError
 
 
@@ -36,7 +37,10 @@ class WorktreeTests(unittest.TestCase):
                     Store.init(main, share_from=other)
                 with self.assertRaises(HandshkError):
                     Store.init(root, share_from=main)
-                cli("claim", task, "--as", "second")
+                claimed = cli("claim", task, "--as", "second", "--files", "./lib/a.py")
+                self.assertEqual(claimed["branch"], "second")
+                self.assertEqual(board.claim_task(task, "second")["start_commit"],
+                                 git("-C", str(other), "rev-parse", "--short", "HEAD"))
                 with self.assertRaises(HandshkError):
                     board.claim_task(task, "first")
                 (other / "local.txt").touch()
@@ -46,3 +50,20 @@ class WorktreeTests(unittest.TestCase):
                                  git("-C", str(other), "rev-parse", "--short", "HEAD"))
                 self.assertEqual(Path(cli("archive", "--days", "0")["archive_path"]).parent,
                                  board.path.parent)
+
+    def test_overlap_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp, Store.init(Path(tmp))[0] as board:
+            first = dispatch_tool(board, "handshk_add", {"title": "one", "files": ["./a"]})
+            second = board.add_task("two")
+            board.claim_task(first["id"], "x")
+            args = {"task_id": second["id"], "agent": "y", "files": ["a", "b"]}
+            claim = dispatch_tool(board, "handshk_claim", args)
+            self.assertEqual(claim["overlaps"], [{"id": first["id"], "owner": "x", "files": ["a"]}])
+            with self.assertRaises(HandshkError):
+                board.claim_task(second["id"], "y", ["../bad"])
+            with self.assertRaises(ValueError):
+                dispatch_tool(board, "handshk_claim", dict(args, files="bad"))
+            self.assertNotIn("branch", board.release_task(first["id"]))
+            self.assertEqual(board.claim_task(second["id"], "y")["overlaps"], [])
+            board.close_task(second["id"], "done", files=["b"])
+            self.assertEqual(board.get_task(second["id"])["files"], ["b"])

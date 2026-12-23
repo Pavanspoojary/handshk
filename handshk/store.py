@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from .git_ctx import worktree_repo
+from .git_ctx import branch_name, head_short, worktree_repo
 
 DB_DIR = ".handshk"
 DB_NAME = "state.db"
@@ -134,6 +134,16 @@ class HandshkError(RuntimeError):
     """Domain error raised for invalid state transitions or missing items."""
 
 
+def _planned_files(files: list[str] | None) -> str:
+    paths = []
+    for raw in files or []:
+        path = Path(raw.strip())
+        if path.is_absolute() or ".." in path.parts or not path.parts or "," in raw:
+            raise HandshkError("Specify repository-relative file paths without commas or '..'.")
+        paths.append(path.as_posix())
+    return ",".join(dict.fromkeys(paths))
+
+
 def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
 
@@ -164,6 +174,12 @@ class Store:
         self._conn.execute("PRAGMA busy_timeout = 10000")
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS claim_context (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                branch TEXT NOT NULL, start_commit TEXT NOT NULL
+            )
+        """)
         self._ensure_indexes_and_fts()
 
     @contextmanager
@@ -294,8 +310,15 @@ class Store:
             ids,
         ).fetchall():
             open_blockers[r["task_id"]].append(r["blocker_id"])
+        contexts = {
+            r["task_id"]: {"branch": r["branch"], "start_commit": r["start_commit"]}
+            for r in self._conn.execute(
+                f"SELECT * FROM claim_context WHERE task_id IN ({ph})", ids
+            )
+        }
         return [
             {
+                **contexts.get(row["id"], {}),
                 "id": row["id"],
                 "title": row["title"],
                 "spec": row["spec"],
@@ -389,6 +412,7 @@ class Store:
             cur = self._conn.execute(sql, params)
             if cur.rowcount != 1:
                 raise HandshkError(f"Task {task_id} could not be released.")
+            self._conn.execute("DELETE FROM claim_context WHERE task_id = ?", (task_id,))
             return self.get_task(task_id)
 
     def recent_done(self, limit: int = 10) -> list[dict[str, Any]]:
@@ -658,6 +682,7 @@ class Store:
         spec: str = "",
         blocked_by: list[str] | None = None,
         priority: int = 2,
+        files: list[str] | None = None,
     ) -> dict[str, Any]:
         title = title.strip()
         if not title:
@@ -677,10 +702,10 @@ class Store:
             task_id = self._next_task_id()
             self._conn.execute(
                 """
-                INSERT INTO tasks (id, title, spec, status, priority, created_at, updated_at)
-                VALUES (?, ?, ?, 'open', ?, ?, ?)
+                INSERT INTO tasks (id, title, spec, status, priority, files, created_at, updated_at)
+                VALUES (?, ?, ?, 'open', ?, ?, ?, ?)
                 """,
-                (task_id, title, spec.strip(), priority, now, now),
+                (task_id, title, spec.strip(), priority, _planned_files(files), now, now),
             )
             for b in dict.fromkeys(blockers):
                 if b == task_id or self._has_path(b, task_id):
@@ -760,10 +785,11 @@ class Store:
             ).fetchall()
         return self._rows_to_tasks(rows)
 
-    def claim_task(self, task_id: str, agent: str) -> dict[str, Any]:
+    def claim_task(self, task_id: str, agent: str, files: list[str] | None = None) -> dict[str, Any]:
         agent = agent.strip()
         if not agent:
             raise HandshkError("Agent name cannot be empty.")
+        branch, start_commit = branch_name(self.root), head_short(self.root)
         with self._write_tx():
             task = self.get_task(task_id)
             if task["status"] == "done":
@@ -779,16 +805,32 @@ class Store:
             cur = self._conn.execute(
                 """
                 UPDATE tasks
-                SET status = 'in_progress', owner = ?, updated_at = ?
+                SET status = 'in_progress', owner = ?, updated_at = ?, files = COALESCE(?, files)
                 WHERE id = ?
                   AND status IN ('open', 'in_progress')
                   AND (owner IS NULL OR owner = ?)
                 """,
-                (agent, now, task_id, agent),
+                (agent, now, _planned_files(files) if files is not None else None, task_id, agent),
             )
             if cur.rowcount != 1:
                 raise HandshkError(f"Task {task_id} could not be claimed by {agent}.")
-            return self.get_task(task_id)
+            self._conn.execute(
+                "INSERT OR IGNORE INTO claim_context VALUES (?, ?, ?)",
+                (task_id, branch, start_commit),
+            )
+            claimed = self.get_task(task_id)
+            if claimed["files"]:
+                claimed["overlaps"] = []
+                for other in self._conn.execute(
+                    "SELECT id, owner, files FROM tasks WHERE status='in_progress' AND id != ?",
+                    (task_id,),
+                ):
+                    shared = sorted(set(claimed["files"]).intersection(other["files"].split(",")))
+                    if shared:
+                        claimed["overlaps"].append(
+                            {"id": other["id"], "owner": other["owner"], "files": shared}
+                        )
+            return claimed
 
     def close_task(
         self,

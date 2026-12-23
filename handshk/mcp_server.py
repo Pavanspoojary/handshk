@@ -40,6 +40,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Planned repository-relative files"},
                 "title": {"type": "string"},
                 "spec": {"type": "string", "default": ""},
                 "blocked_by": {"type": "array", "items": {"type": "string"}},
@@ -54,6 +55,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Planned repository-relative files"},
                 "task_id": {"type": "string"},
                 "agent": {"type": "string"},
             },
@@ -157,6 +159,12 @@ def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
         return data
     if name == "handshk_ready":
         return store.ready_tasks(limit=_optional_int(args, "limit", 10))
+    if name in ("handshk_add", "handshk_claim", "handshk_close"):
+        files = args.get("files")
+        if files is not None and (
+            not isinstance(files, list) or not all(isinstance(x, str) for x in files)
+        ):
+            raise ValueError("'files' must be an array of strings")
     if name == "handshk_add":
         blocked_by = args.get("blocked_by")
         if blocked_by is not None and (
@@ -167,6 +175,7 @@ def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
         if not isinstance(spec, str):
             raise ValueError("'spec' must be a string")
         return store.add_task(
+            files=files,
             title=_require_str(args, "title"),
             spec=spec,
             blocked_by=blocked_by,
@@ -175,6 +184,7 @@ def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
     if name == "handshk_claim":
         return store.claim_task(
             _require_str(args, "task_id"),
+            files=files,
             agent=_require_str(args, "agent"),
         )
     if name == "handshk_send":
@@ -209,11 +219,6 @@ def dispatch_tool(store: Store, name: str, args: dict[str, Any]) -> Any:
             message_ids=msg_ids,
         )
     if name == "handshk_close":
-        files = args.get("files")
-        if files is not None and (
-            not isinstance(files, list) or not all(isinstance(x, str) for x in files)
-        ):
-            raise ValueError("'files' must be an array of strings")
         commit_raw = args.get("commit_ref")
         if commit_raw is not None and not isinstance(commit_raw, str):
             raise ValueError("'commit_ref' must be a string")

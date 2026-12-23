@@ -635,7 +635,9 @@ def _handle_action(stdscr: curses.window, state: TuiState, key: str) -> None:
         claimed = state.store.claim_task(task["id"], agent)
         state.default_agent = agent
         state.refresh()
-        state.set_flash(f"Claimed {claimed['id']} as {claimed['owner']}")
+        overlaps = ", ".join(t["id"] for t in claimed.get("overlaps", []))
+        warning = f" | File overlap: {overlaps}" if overlaps else ""
+        state.set_flash(f"Claimed {claimed['id']} as {claimed['owner']}{warning}")
     elif key == "r":
         released = state.store.release_task(task["id"])
         state.refresh()
